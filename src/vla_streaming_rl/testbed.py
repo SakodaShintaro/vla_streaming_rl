@@ -13,7 +13,6 @@ import numpy as np
 from vla_streaming_rl.agents.cnn_agent import CNNAgent
 from vla_streaming_rl.agents.siglip_agent import SiglipAgent
 from vla_streaming_rl.agents.vla_agent import VLAAgent
-from vla_streaming_rl.envs.animalai.curriculum import seen_in_training
 from vla_streaming_rl.episode_log import EpisodeRecord, save_episode_data
 from vla_streaming_rl.render import render_frame
 
@@ -77,22 +76,20 @@ def run_testbed(
     window_name: str,
     global_step: int,
     result_dir: Path,
-    train_variant: str,
-    train_levels: list[str],
+    seen: set[str],
 ) -> dict[str, float]:
     """Sweep every arena the env's SequentialSelector serves and write results.
 
     Returns per-level pass rates plus the overall "cleared" count and
     "success_rate" so callers can push them into run summaries. Training draws
     one variant of every competition task, so part of the Testbed is arenas the
-    run has trained on; `seen_in_training` splits the sweep into that part and
+    run has trained on; `seen` names them and splits the sweep into that part and
     the held-out one, and both rates are reported. Every episode is kept under
     ``episode_log/<arena>``.
     """
     result_dir.mkdir(parents=True, exist_ok=True)
     selector = env.unwrapped.selector
     arena_count = len(selector.arenas)
-    seen = seen_in_training(train_variant, train_levels)
     print(f"Running {arena_count} arenas, 1 episode each.")
 
     result_path = result_dir / "test_result.tsv"

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 
+import cv2
 import gymnasium as gym
 import numpy as np
 
@@ -327,3 +328,122 @@ class ZeroObsOnDoneWrapper(gym.ObservationWrapper):
             obs = {key: np.zeros_like(value) for key, value in obs.items()}
 
         return obs, reward, terminated, truncated, info
+
+
+class GameScreenWrapper(gym.Wrapper):
+    """Animal-AI の観測の画像を、ゲームの画面のように書き込んだものに差し替える。
+
+    Animal-AI は画面に何も表示しないので、ゲームを遊ぶように学習したエージェントに読ませるために
+    足す。``screen`` は画面の形で、``SCREENS`` から選ぶ。``hud`` は上端にレベルの番号・体力・
+    取った餌の数を書く。
+    ``result_screen`` はエピソードの終わりの画面に結果を書く。``life_game`` はライフ制のゲームの
+    ときで、レベルの番号を環境のステージの番号にして、残りのライフも書き、ライフが尽きた失敗には
+    GAME OVER と書く。
+    """
+
+    # 画面の形ごとの (観測から切り出す行の範囲（高さに対する割合）, 拡大した後の (幅, 高さ),
+    # 左右それぞれに足す幅)。足す部分は黒で埋める。
+    # square は観測のまま。ほかは学習に使われた 1280x720 にそろえる。stretch は全体を横に
+    # 引き伸ばす。crop は中央の 16:9 の帯を拡大する。pad は全体を 720x720 に拡大して左右を埋める
+    SCREENS = {
+        "square": ((0.0, 1.0), None, 0),
+        "stretch": ((0.0, 1.0), (1280, 720), 0),
+        "crop": ((7 / 32, 25 / 32), (1280, 720), 0),
+        "pad": ((0.0, 1.0), (720, 720), 280),
+    }
+    # 上端に書く状態の行（ライフ制でないとき, ライフ制のとき）
+    STATUS = (
+        "LEVEL {level}: FIND THE FOOD   HEALTH {health:.0f}   FOOD {food}",
+        "LEVEL {level}: FIND THE FOOD  LIVES {lives}  HEALTH {health:.0f}  FOOD {food}",
+    )
+    # 終わりの画面に書く結果（失敗, 成功, ライフが尽きた失敗）
+    RESULTS = ("LEVEL FAILED", "LEVEL CLEARED", "GAME OVER")
+
+    def __init__(
+        self, env: gym.Env, screen: str, hud: bool, result_screen: bool, life_game: bool
+    ) -> None:
+        super().__init__(env)
+        assert screen in self.SCREENS, screen
+        self.hud = hud
+        self.result_screen = result_screen
+        self.life_game = life_game
+        height, width = env.observation_space["image"].shape[1:]
+        rows, size, self.border = self.SCREENS[screen]
+        self.rows = [round(height * row) for row in rows]
+        self.size = (width, height) if size is None else size
+        spaces = dict(env.observation_space.spaces)
+        spaces["image"] = gym.spaces.Box(
+            low=0.0,
+            high=1.0,
+            shape=(3, self.size[1], self.size[0] + 2 * self.border),
+            dtype=np.float32,
+        )
+        self.observation_space = gym.spaces.Dict(spaces)
+        # 何番目のエピソードか。ライフ制では環境のステージの番号
+        self.level = 0
+        # ライフ制で、いまの挑戦を含めてあと何回失敗できるか
+        self.lives = 0
+        # このエピソードで取った餌の数
+        self.food = 0
+
+    def reset(self, **kwargs) -> tuple:
+        obs, info = self.env.reset(**kwargs)
+        self.level += 1
+        if self.life_game:
+            self.level, self.lives = info["stage"], info["lives_left"] + 1
+        self.food = 0
+        return self._draw(obs, info, []), info
+
+    def step(self, action: np.ndarray) -> tuple:
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        done = terminated or truncated
+        # 餌を取ったステップだけ報酬が正になる
+        self.food += int(reward > 0)
+        success = done and info["success"]
+        self.lives -= int(done and not success)
+        game_over = self.life_game and self.lives == 0
+        result = self.RESULTS[int(success) + 2 * int(game_over)]
+        obs = self._draw(obs, info, [result] * (done and self.result_screen))
+        return obs, reward, terminated, truncated, info
+
+    def _draw(self, obs: dict, info: dict, results: list[str]) -> dict:
+        """観測の画像を画面の形にそろえ、状態の行と ``results`` の結果を書いた観測を返す。"""
+        frame = (obs["image"].transpose(1, 2, 0) * 255.0).astype(np.uint8)
+        frame = cv2.resize(
+            frame[self.rows[0] : self.rows[1]], self.size, interpolation=cv2.INTER_CUBIC
+        )
+        frame = cv2.copyMakeBorder(
+            frame, 0, 0, self.border, self.border, cv2.BORDER_CONSTANT, value=(0, 0, 0)
+        )
+        height = frame.shape[0]
+        status = self.STATUS[self.life_game].format(
+            level=self.level, lives=self.lives, health=info["health"], food=self.food
+        )
+        # (文字, 帯の中心の高さ, 状態の行を 1 とした文字の大きさ)
+        texts = [(status, height // 24, 1.0)] * self.hud
+        texts += [(result, height // 3, 2.4) for result in results]
+        for text, center_y, size in texts:
+            self._write(frame, text, center_y, size)
+        return {**obs, "image": frame.transpose(2, 0, 1).astype(np.float32) / 255.0}
+
+    def _write(self, frame: np.ndarray, text: str, center_y: int, size: float) -> None:
+        """画面 (H, W, 3) の高さ ``center_y`` に黒い帯を敷いて、文字を中央に書き込む。"""
+        width = frame.shape[1]
+        scale = size * width / 830.0
+        thickness = round(scale * 2)
+        (text_width, text_height), _ = cv2.getTextSize(
+            text, cv2.FONT_HERSHEY_DUPLEX, scale, thickness
+        )
+        cv2.rectangle(
+            frame, (0, center_y - text_height), (width, center_y + text_height), (0, 0, 0), -1
+        )
+        cv2.putText(
+            frame,
+            text,
+            ((width - text_width) // 2, center_y + text_height // 2),
+            cv2.FONT_HERSHEY_DUPLEX,
+            scale,
+            (255, 255, 255),
+            thickness,
+            cv2.LINE_AA,
+        )

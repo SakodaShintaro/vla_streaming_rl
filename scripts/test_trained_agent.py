@@ -30,7 +30,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from vla_streaming_rl.build import build_all
 from vla_streaming_rl.checkpoint import load_checkpoint_weights, load_global_step
-from vla_streaming_rl.envs.animalai.curriculum import training_levels
+from vla_streaming_rl.envs.animalai.curriculum import seen_in_training, training_levels
 from vla_streaming_rl.script_setup import disable_render_if_headless, resolve_seed, seed_everything
 from vla_streaming_rl.testbed import run_testbed
 from vla_streaming_rl.wrappers import make_env
@@ -86,11 +86,13 @@ def main(
         args.env_id,
         global_step,
         result_dir,
-        args.env_factory.train_variant,
-        training_levels(
-            args.env_factory.mode,
+        seen_in_training(
             args.env_factory.train_variant,
-            list(args.env_factory.train_levels),
+            training_levels(
+                args.env_factory.mode,
+                args.env_factory.train_variant,
+                list(args.env_factory.train_levels),
+            ),
         ),
     )
 
