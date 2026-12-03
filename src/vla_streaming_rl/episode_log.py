@@ -2,6 +2,8 @@
 """1エピソード分の記録（描画、観測、行動、報酬、位置、テキスト）と、その保存。
 学習と評価の両方で、同じ形のログを残すために使う。"""
 
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,10 +18,19 @@ class EpisodeRecord:
     """エピソードの中でエージェントが行動を決めた観測ごとに、並びの順に1つずつ積む。最初はリセット
     直後の観測で、そのあとはステップごとに返った観測。どのリストも同じ位置が同じ観測の分で、
     リプレイバッファの1行と同じく、その観測で行動を決めるときにエージェントが読んだもの（観測、
-    前の行動、観測と一緒に返った報酬）と、そのときの位置を持つ。"""
+    前の行動、観測と一緒に返った報酬）と、そのときの位置を持つ。
 
-    # 描画したフレーム（RGB）
-    frames: list[np.ndarray]
+    描画と観測の画像だけは積まずに、来るたびに一時ディレクトリの動画へ書き出す。長く続く
+    エピソードでも、持つメモリが画像の枚数に比例して増えないようにするため。"""
+
+    # 書き出している途中の動画を置く一時ディレクトリ。この記録が捨てられると消える
+    work_dir: tempfile.TemporaryDirectory
+    # 描画したフレーム（RGB）の動画と、その1枚の形
+    render_writer: imageio.core.Format.Writer
+    frame_shape: tuple[int, ...]
+    # 観測の画像の動画と、その1枚の形
+    obs_writer: imageio.core.Format.Writer
+    obs_shape: tuple[int, ...]
     # その観測が返る前に実行した行動（エージェントが前の行動として読むもの）。リセット直後の分は
     # 前のエピソードの最後の行動
     prev_actions: list[np.ndarray]
@@ -27,7 +38,6 @@ class EpisodeRecord:
     # 報酬は 0
     rewards: list[float]
     shaped_rewards: list[float]
-    observations: list[np.ndarray]
     texts: list[dict[str, str]]
     xyzs: list[tuple[float, float, float]]
     # 位置と一緒に記録する、エージェントの向き（yaw、度）
@@ -50,18 +60,54 @@ class EpisodeRecord:
         """リセット直後の描画と観測から、エピソードの記録を始める。``prev_action`` はリセット直後の
         観測でエージェントが前の行動として読んだもの（前のエピソードの最後の行動）。"""
         log_position = "agent_xyz" in reset_info
-        return cls(
-            frames=[frame],
+        work_dir = tempfile.TemporaryDirectory()
+        record = cls(
+            work_dir=work_dir,
+            render_writer=imageio.get_writer(
+                str(Path(work_dir.name) / "render.mp4"), fps=10, macro_block_size=1
+            ),
+            frame_shape=frame.shape,
+            obs_writer=imageio.get_writer(
+                str(Path(work_dir.name) / "obs.mp4"),
+                fps=10,
+                macro_block_size=1,
+                codec="libx264rgb",
+                pixelformat="rgb24",
+                output_params=["-crf", "0"],
+            ),
+            obs_shape=obs["image"].shape,
             prev_actions=[prev_action.copy()],
             rewards=[0.0],
             shaped_rewards=[reset_info["shaped_reward"]],
-            observations=[obs["image"].copy()],
             texts=[texts],
             xyzs=[reset_info["agent_xyz"]] if log_position else [],
             yaws=[reset_info["agent_rotation"][1]] if log_position else [],
             scalar_obs=[read_scalar_obs(obs)],
             log_position=log_position,
         )
+        record._write_images(frame, obs)
+        return record
+
+    def _write_images(self, frame: np.ndarray, obs: dict) -> None:
+        """描画と観測の画像を1枚ずつ動画へ書き出す。"""
+        # Stable-panel contract: an agent emits the same set of equally-shaped
+        # panels every step, so every render frame has the same size. Fail loudly
+        # if that is violated rather than letting the video encoder error out.
+        assert frame.shape == self.frame_shape, (
+            f"Episode produced frames of differing sizes {frame.shape} and {self.frame_shape}; "
+            "an agent's panel set / shapes must stay constant across the run."
+        )
+        assert obs["image"].shape == self.obs_shape, (
+            f"Episode produced observations of differing sizes {obs['image'].shape} "
+            f"and {self.obs_shape}"
+        )
+        # libx264 (yuv420p) requires even width/height; the concatenated panel strip
+        # can be an odd size. Pad one black row/column when needed.
+        height, width = frame.shape[:2]
+        self.render_writer.append_data(
+            np.pad(frame, ((0, height % 2), (0, width % 2), (0, 0)), mode="constant")
+        )
+        self.obs_writer.append_data((obs["image"].transpose(1, 2, 0) * 255).astype(np.uint8))
 
     def add_step(
         self,
@@ -77,14 +123,13 @@ class EpisodeRecord:
         self.prev_actions.append(action.copy())
         self.rewards.append(reward)
         self.shaped_rewards.append(info["shaped_reward"])
-        self.observations.append(obs["image"].copy())
         if self.log_position:
             self.xyzs.append(info["agent_xyz"])
             # agent_rotation は (pitch, yaw, roll)
             self.yaws.append(info["agent_rotation"][1])
         self.scalar_obs.append(read_scalar_obs(obs))
-        self.frames.append(frame)
         self.texts.append(texts)
+        self._write_images(frame, obs)
 
 
 def save_episode_texts(episode_log_dir: Path, text_list: list[dict[str, str]]) -> None:
@@ -111,50 +156,14 @@ def save_episode_texts(episode_log_dir: Path, text_list: list[dict[str, str]]) -
 
 def save_episode_data(episode_dir: Path, name: str, record: EpisodeRecord) -> None:
     """Save episode videos, actions, rewards and positions"""
-    if not record.frames:
-        return
-
-    # Stable-panel contract: an agent emits the same set of equally-shaped
-    # panels every step, so every render frame has the same size. Fail loudly
-    # if that is violated rather than letting the video encoder error out.
-    frame_sizes = {img.shape for img in record.frames}
-    assert len(frame_sizes) == 1, (
-        f"Episode '{name}' produced frames of differing sizes {frame_sizes}; "
-        "an agent's panel set / shapes must stay constant across the run."
-    )
-
-    # libx264 (yuv420p) requires even width/height; the concatenated panel strip
-    # can be an odd size. Pad one black row/column when needed.
-    frame_list = record.frames
-    h, w = frame_list[0].shape[:2]
-    if h % 2 or w % 2:
-        frame_list = [
-            np.pad(img, ((0, h % 2), (0, w % 2), (0, 0)), mode="constant") for img in frame_list
-        ]
+    # 同じ記録を別の名前でもう一度残すことがある。2回目の close は何もしない
+    record.render_writer.close()
+    record.obs_writer.close()
 
     episode_log_dir = episode_dir / f"{name}"
     episode_log_dir.mkdir(parents=True, exist_ok=True)
-
-    video_path = episode_log_dir / "render.mp4"
-    imageio.mimsave(str(video_path), frame_list, fps=10, macro_block_size=1)
-
-    obs_rgb_images = [
-        (obs.transpose(1, 2, 0) * 255).astype(np.uint8) for obs in record.observations
-    ]
-    obs_sizes = {img.shape for img in obs_rgb_images}
-    assert len(obs_sizes) == 1, (
-        f"Episode '{name}' produced observations of differing sizes {obs_sizes}"
-    )
-    obs_video_path = episode_log_dir / "obs.mp4"
-    imageio.mimsave(
-        str(obs_video_path),
-        obs_rgb_images,
-        fps=10,
-        macro_block_size=1,
-        codec="libx264rgb",
-        pixelformat="rgb24",
-        output_params=["-crf", "0"],
-    )
+    for video_name in ("render.mp4", "obs.mp4"):
+        shutil.copyfile(Path(record.work_dir.name) / video_name, episode_log_dir / video_name)
 
     save_episode_texts(episode_log_dir, record.texts)
 
