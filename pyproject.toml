@@ -26,12 +26,9 @@ dependencies = [
     "pytesseract",
     "pyautogui",
     "pynput",
-    "mamba-ssm",
-    "causal-conv1d",
-    "flash-attn",
-    "torch>=2.8,<2.9",
-    "torchvision>=0.23,<0.24",
-    "transformers>=5.13",
+    "torch>=2.15,<2.16",
+    "torchvision>=0.29.2,<0.30",
+    "transformers>=5.26",
     "scipy>=1.17.0",
     "hydra-core>=1.3",
     "omegaconf>=2.3",
@@ -70,7 +67,7 @@ packages = ["src/vla_streaming_rl"]
 
 [tool.uv]
 exclude-newer = "10 days"
-exclude-newer-package = { torch = false, torchvision = false }
+exclude-newer-package = { torch = false, torchvision = false, transformers = "2026-12-05T00:00:00Z" }
 index-url = "https://pypi.org/simple"
 override-dependencies = [
     "protobuf==3.20.3",
@@ -82,17 +79,14 @@ override-dependencies = [
 ]
 
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [tool.uv.sources]
-causal-conv1d = { url = "https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.6.0/causal_conv1d-1.6.0+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl" }
-flash-attn = { url = "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl" }
-mamba-ssm = { url = "https://github.com/state-spaces/mamba/releases/download/v2.3.1/mamba_ssm-2.3.1+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl" }
 carla = { path = "../../CARLA_0.9.16/PythonAPI/carla/dist/carla-0.9.16-cp312-cp312-manylinux_2_31_x86_64.whl" }
-torch = { index = "pytorch-cu128" }
-torchvision = { index = "pytorch-cu128" }
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
 
 [tool.ruff]
 line-length = 100

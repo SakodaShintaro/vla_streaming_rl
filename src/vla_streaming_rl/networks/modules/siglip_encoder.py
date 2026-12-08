@@ -54,7 +54,10 @@ class SiglipEncoder(nn.Module):
         super().__init__()
         self.device = device
         self.resolution = siglip_config.resolution
-        self.model = SiglipVisionModel.from_pretrained(siglip_config.model_id).to(device)
+        # Hub のカーネルへの層の差し替えは止める（理由は vlm_backbone.load_model と同じ）
+        self.model = SiglipVisionModel.from_pretrained(
+            siglip_config.model_id, use_kernels=False
+        ).to(device)
         # SigLIP2 の位置の埋め込みは事前学習の解像度の格子のものなので、解像度はそれに合わせる
         assert self.resolution == self.model.config.image_size, (
             self.resolution,

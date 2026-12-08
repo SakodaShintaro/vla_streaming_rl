@@ -1,14 +1,4 @@
 # SPDX-License-Identifier: MIT
-# Both lines work around transformers not finding FLA's gated delta rule kernels
-# (huggingface/transformers#48148), which silently leaves 18 of the model's 24
-# layers on the torch fallback. The resolver only walks attributes reachable
-# from the package root, so importing the submodule is what makes the chained
-# path resolve; the alias covers the name FLA 0.5.0 exports it under. Both must
-# run before `modeling_qwen3_5` is imported, which is when its decorators bind.
-import fla.ops.gated_delta_rule as _gated_delta_rule
-
-_gated_delta_rule.recurrent_gated_delta_rule = _gated_delta_rule.fused_recurrent_gated_delta_rule
-
 import torch
 from torch import nn
 from transformers import (
@@ -38,6 +28,11 @@ def load_model(
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
         device_map=device,
+        # transformers は既定で一部の層を Hub のカーネル（kernels-community/*）に差し替える。
+        # それらは実行時に Hub から読み込まれ、uv.lock では版を固定できない（Hub 側で更新されると
+        # 中身が変わる）。ストリーミングの 1 ステップも速くならなかったので、差し替えは止めて、
+        # 手元の fla と transformers の torch の実装で計算する
+        use_kernels=False,
     )
     processor = AutoProcessor.from_pretrained(model_id, device_map=device)
 

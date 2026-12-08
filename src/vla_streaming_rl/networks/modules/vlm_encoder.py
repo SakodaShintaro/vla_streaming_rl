@@ -64,10 +64,9 @@ class ExactPhaseRotaryEmbedding(Qwen3_5TextRotaryEmbedding):
         # (3, B, L, rotary_dim / 2) の角度を fp64 で作り、2π で mod を取る
         phases = position_ids[..., None].to(torch.float64) * self.inv_freq.to(torch.float64)
         freqs = torch.remainder(phases, 2.0 * math.pi).to(torch.float32)
-        freqs = self.apply_interleaved_mrope(freqs, self.mrope_section)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * self.attention_scaling
-        sin = emb.sin() * self.attention_scaling
+        # 周波数ごとに時間・縦・横のどの成分を使うかの並べ替えは、元のクラスの処理をそのまま使う
+        cos = self.recomposition_frequencies(freqs.cos() * self.attention_scaling)
+        sin = self.recomposition_frequencies(freqs.sin() * self.attention_scaling)
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
@@ -254,7 +253,7 @@ class VLMEncoder(nn.Module):
                 image_grid_thw=inputs["image_grid_thw"],
                 mm_token_type_ids=inputs["mm_token_type_ids"],
                 position_ids=step_positions,
-                past_key_values=self.stream_cache,
+                cache=self.stream_cache,
                 use_cache=True,
                 output_hidden_states=True,
                 logits_to_keep=1,
@@ -362,7 +361,7 @@ class VLMEncoder(nn.Module):
         self.vlm(
             input_ids=prompt_ids,
             position_ids=self._text_positions(self.stream_prompt_len),
-            past_key_values=self.stream_cache,
+            cache=self.stream_cache,
             use_cache=True,
             logits_to_keep=1,
         )

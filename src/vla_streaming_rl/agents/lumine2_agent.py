@@ -287,7 +287,7 @@ class Lumine2Agent:
             image_grid_thw=inputs["image_grid_thw"],
             mm_token_type_ids=inputs["mm_token_type_ids"],
             position_ids=positions,
-            past_key_values=self.cache,
+            cache=self.cache,
             use_cache=True,
             logits_to_keep=1,
         )
@@ -298,7 +298,7 @@ class Lumine2Agent:
         outputs = self.vlm(
             input_ids=torch.tensor([[token]], device=self.device),
             position_ids=torch.full((3, 1, 1), self.next_position, device=self.device),
-            past_key_values=self.cache,
+            cache=self.cache,
             use_cache=True,
         )
         self.next_position += 1

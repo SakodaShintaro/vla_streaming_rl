@@ -4,7 +4,6 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from mamba_ssm.modules.mamba2 import Mamba2
 
 from .self_attention import SelfAttention
 
@@ -90,35 +89,6 @@ class CausalAttentionLayer(nn.Module):
         B, T, C = x.size()
         current_mask = self.causal_mask[:T, :T]
         output = self.attn(x, attn_mask=current_mask)
-        return output, rnn_state
-
-
-class MambaLayer(nn.Module):
-    """
-    Temporal processing layer using Mamba2
-
-    Args:
-        hidden_dim: Hidden dimension
-    """
-
-    def __init__(self, hidden_dim: int) -> None:
-        super().__init__()
-        self.hidden_dim = hidden_dim
-        # headdim is the per-head SSM dimension and must divide d_inner
-        # (= 2 * hidden_dim with Mamba2's default expand=2). 64 is Mamba2's
-        # standard head size, giving nheads = 2 * hidden_dim / 64.
-        self.mamba = Mamba2(d_model=hidden_dim, headdim=64)
-
-    def get_rnn_state_size(self) -> int:
-        """Return hidden_dim since state is not used"""
-        return self.hidden_dim
-
-    def forward(
-        self,
-        x: torch.Tensor,  # [B, T, C]
-        rnn_state: torch.Tensor,  # [1, B, C]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        output = self.mamba(x)
         return output, rnn_state
 
 
@@ -275,11 +245,6 @@ def CausalTransformerBlock(
         CausalAttentionLayer(hidden_dim, n_head, max_position_embeddings),
         layer_scale_init,
     )
-
-
-def MambaBlock(hidden_dim: int, layer_scale_init: float) -> BaseTemporalBlock:
-    """Mamba state space model block (same structure as Transformer block)"""
-    return BaseTemporalBlock(hidden_dim, MambaLayer(hidden_dim), layer_scale_init)
 
 
 def GRUBlock(hidden_dim: int, layer_scale_init: float) -> BaseTemporalBlock:
