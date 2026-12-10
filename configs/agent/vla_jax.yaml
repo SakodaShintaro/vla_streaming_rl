@@ -1,0 +1,14 @@
+# @package _global_
+# VLA の JAX 版。ネットワークとヘッドの設定は vla と同じものを使う
+defaults:
+  - vla
+  - _self_
+
+agent_type: vla_jax
+
+vla:
+  # 1 ステップ（前の行動・報酬・スカラーの観測の文と画像）のトークンの数の上限。full attention の層の KV の
+  # スロットを (stream_window_steps + 1) * max_step_tokens 個先に確保する
+  max_step_tokens: 256
+  # 指示の文のトークンの数の上限（KV の指示の文の領域の大きさ）
+  max_prompt_tokens: 512

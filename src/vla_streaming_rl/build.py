@@ -31,10 +31,14 @@ def build_all(
     つないだもの。"""
     if args.agent_type == "vla":
         return build_vla(env, args)
-    if args.agent_type == "siglip":
+    elif args.agent_type == "vla_jax":
+        return build_vla_jax(env, args)
+    elif args.agent_type == "siglip":
         return build_siglip(env, args)
-    assert args.agent_type == "cnn", args.agent_type
-    return build_cnn(env, args)
+    elif args.agent_type == "cnn":
+        return build_cnn(env, args)
+    else:
+        raise AssertionError(f"Unknown agent_type: {args.agent_type}")
 
 
 def _instruction(env: Env, args: DictConfig) -> str:
@@ -71,6 +75,49 @@ def build_vla(env: Env, args: DictConfig) -> tuple[VLAActorCriticWithActionValue
         max_grad_norm=args.max_grad_norm,
         use_done=args.use_done,
         seq_len=network.seq_len,
+        actor_lr=args.actor_lr,
+        critic_lr=args.critic_lr,
+        lora_lr=args.lora_lr,
+        lora_beta1=args.lora_beta1,
+        weight_decay=args.weight_decay,
+        buffer_size=args.replay_buffer.size,
+        buffer_device=args.replay_buffer.device,
+        priority_alpha=args.replay_buffer.priority_alpha,
+        priority_beta=args.replay_buffer.priority_beta,
+        priority_epsilon=args.replay_buffer.priority_epsilon,
+        reset_on_episode_end=args.reset_on_episode_end,
+        streaming_update=args.streaming_update,
+        instruction=_instruction(env, args),
+    )
+    return network, agent
+
+
+def build_vla_jax(env: Env, args: DictConfig):
+    """VLA の JAX 版。ネットワークの構成は build_vla と同じ config から作る。"""
+    import numpy as np
+
+    from vla_streaming_rl.jax_vla.agent import JaxVLAAgent
+    from vla_streaming_rl.jax_vla.network import JaxVLANetwork
+
+    image_names = image_obs_names(env.observation_space)
+    network = JaxVLANetwork(
+        image_shapes=[env.observation_space[name].shape for name in image_names],
+        action_dim=env.action_space.shape[0],
+        args=args,
+        use_lora_gdn=args.streaming_update,
+        # 乱数の鍵は seed_everything で決めた numpy の乱数から作る
+        seed=int(np.random.randint(0, 2**31 - 1)),
+    )
+    agent = JaxVLAAgent(
+        action_space=env.action_space,
+        image_names=image_names,
+        network=network,
+        normalizing_by_return=args.normalizing_by_return,
+        reward_scaler=build_reward_scaler(args.reward_scale_mode, args.fixed_reward_scale),
+        learning_starts=args.learning_starts,
+        batch_size=args.batch_size,
+        max_grad_norm=args.max_grad_norm,
+        use_done=args.use_done,
         actor_lr=args.actor_lr,
         critic_lr=args.critic_lr,
         lora_lr=args.lora_lr,

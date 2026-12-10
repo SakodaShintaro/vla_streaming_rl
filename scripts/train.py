@@ -15,13 +15,12 @@ from pathlib import Path
 import cv2
 import hydra
 import numpy as np
-import torch
 import wandb
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf
 
+from vla_streaming_rl import checkpoint as torch_checkpoint
 from vla_streaming_rl.build import build_all
-from vla_streaming_rl.checkpoint import load_checkpoint_weights, save_checkpoint
 from vla_streaming_rl.envs.animalai.curriculum import seen_in_training, training_levels
 from vla_streaming_rl.episode_log import EpisodeRecord, save_episode_data
 from vla_streaming_rl.render import render_frame
@@ -110,11 +109,25 @@ def write_success_rate(path: Path, curriculum: dict) -> None:
         f.write(f"all,{len(cleared)},{successes},{successes / len(cleared):.4f}\n")
 
 
-def load_resume_state(resume_dir: Path, network, agent, env) -> tuple[TrainState, dict[str, float]]:
+def checkpoint_module(agent_type: str):
+    """重みと最適化器の状態の保存・読み込みとパラメータの数え方。JAX 版のエージェントは別のモジュールを使う。"""
+    if agent_type == "vla_jax":
+        from vla_streaming_rl.jax_vla import checkpoint as jax_checkpoint
+
+        return jax_checkpoint
+    elif agent_type in ("vla", "siglip", "cnn"):
+        return torch_checkpoint
+    else:
+        raise AssertionError(f"Unknown agent_type: {agent_type}")
+
+
+def load_resume_state(
+    resume_dir: Path, network, agent, env, checkpoint
+) -> tuple[TrainState, dict[str, float]]:
     """Restore weights / optimizer / counters / curriculum from a previous run dir,
     as ``save_checkpoint`` and ``save_train_state`` wrote them."""
-    load_checkpoint_weights(resume_dir / "checkpoint.pt", network)
-    agent.load_optimizer_state_dict(torch.load(resume_dir / "optimizer.pt", map_location="cuda"))
+    checkpoint.load_checkpoint_weights(resume_dir / "checkpoint.pt", network)
+    checkpoint.load_optimizer_state(resume_dir / "optimizer.pt", agent)
 
     data = json.loads((resume_dir / "train_state.json").read_text())
     best_score_per_arena: dict[str, float] = {}
@@ -389,11 +402,13 @@ def main(args: DictConfig, exp_name: str, seed: int, result_dir: Path) -> None:
     # made before the network that carries the chain.
     network, agent = build_all(env, args)
 
-    parameter_count = sum(p.numel() for p in agent.network.parameters())
-    print(f"Parameter count: {parameter_count:,}")
+    checkpoint = checkpoint_module(args.agent_type)
+    print(f"Parameter count: {checkpoint.parameter_count(network):,}")
 
     if args.resume_dir is not None:
-        state, best_score_per_arena = load_resume_state(Path(args.resume_dir), network, agent, env)
+        state, best_score_per_arena = load_resume_state(
+            Path(args.resume_dir), network, agent, env, checkpoint
+        )
         print(
             f"Resumed from {args.resume_dir}: "
             f"global_step={state.global_step} episode_id={state.episode_id}"
@@ -506,9 +521,9 @@ def main(args: DictConfig, exp_name: str, seed: int, result_dir: Path) -> None:
         # 再開したときに重みとカウンタの時点がずれないように
         if progress_tenths() > checkpoint_tenths:
             checkpoint_tenths = progress_tenths()
-            save_checkpoint(result_dir, network, agent)
+            checkpoint.save_checkpoint(result_dir, network, agent)
 
-    save_checkpoint(result_dir, network, agent)
+    checkpoint.save_checkpoint(result_dir, network, agent)
 
     env.close()
 

@@ -64,6 +64,15 @@ def load_checkpoint_weights(checkpoint_path: Path, network: torch.nn.Module) -> 
     print(f"Loaded {len(trainable_state)} weight tensors from {checkpoint_path}")
 
 
+def load_optimizer_state(optimizer_path: Path, agent) -> None:
+    """optimizer.pt をエージェントの最適化器に読む。"""
+    agent.load_optimizer_state_dict(torch.load(optimizer_path, map_location="cuda"))
+
+
+def parameter_count(network: torch.nn.Module) -> int:
+    return sum(p.numel() for p in network.parameters())
+
+
 def load_global_step(run_dir: Path) -> int:
     """The training step the checkpoint was written at, from train_state.json."""
     train_state_path = run_dir / "train_state.json"
