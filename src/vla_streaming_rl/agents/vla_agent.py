@@ -74,7 +74,11 @@ class VLAAgent:
         )
         separate_ids = {id(p) for p in critic_params + self.lora_params}
         actor_params = [p for p in network.parameters() if id(p) not in separate_ids]
-        self.head_params = actor_params + critic_params
+        # 方策ヘッドの勾配は残り（エンコーダと価値ヘッド）とは別にクリップする。方策ヘッドの補助の
+        # 損失（MeanFlow など）の勾配が大きくても、critic の勾配まで縮めないように
+        self.policy_params = list(network.policy_head.parameters())
+        policy_ids = {id(p) for p in self.policy_params}
+        self.head_params = [p for p in actor_params + critic_params if id(p) not in policy_ids]
         self.actor_optimizer = optim.AdamW(actor_params, lr=actor_lr, weight_decay=weight_decay)
         self.critic_optimizer = optim.AdamW(critic_params, lr=critic_lr, weight_decay=weight_decay)
         self.lora_optimizer = (
@@ -223,6 +227,9 @@ class VLAAgent:
         result.loss.backward()
         metrics["losses/head_grad_norm"] = nn.utils.clip_grad_norm_(
             self.head_params, self.max_grad_norm
+        ).item()
+        metrics["losses/policy_grad_norm"] = nn.utils.clip_grad_norm_(
+            self.policy_params, self.max_grad_norm
         ).item()
         self.actor_optimizer.step()
         self.critic_optimizer.step()
