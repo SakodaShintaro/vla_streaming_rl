@@ -24,7 +24,8 @@ from vla_streaming_rl.networks.modules.vlm_encoder import STATE_SCALAR_INDICES
 
 sg = jax.lax.stop_gradient
 
-POLICY_TARGET = "vla_streaming_rl.networks.modules.policy_head.DiffusionPolicy"
+DIFFUSION_POLICY_TARGET = "vla_streaming_rl.networks.modules.policy_head.DiffusionPolicy"
+MEANFLOW_POLICY_TARGET = "vla_streaming_rl.networks.modules.policy_head.MeanFlowPolicy"
 VALUE_TARGET = "vla_streaming_rl.networks.modules.value_head.TokenActionValueHead"
 PREDICTION_TARGET = "vla_streaming_rl.networks.modules.prediction_head.MeanFlowPredictionHead"
 # 状態のパラメータの分け方。actor の最適化器が持つものと、critic（価値ヘッド）の最適化器が持つもの
@@ -35,7 +36,13 @@ CRITIC_KEYS = ("value",)
 def head_config(args: DictConfig, action_dim: int) -> dict:
     """config の policy_head / value_head / prediction_head と vla から、ヘッドの計算が使う値を集めたもの。"""
     policy, value, prediction = args.policy_head, args.value_head, args.prediction_head
-    assert policy._target_ == POLICY_TARGET, policy._target_
+    if policy._target_ == DIFFUSION_POLICY_TARGET:
+        policy_kind, policy_loss_weight = "diffusion", float(policy.dacer_loss_weight)
+    elif policy._target_ == MEANFLOW_POLICY_TARGET:
+        policy_kind, policy_loss_weight = "meanflow", float(policy.mean_flow_loss_weight)
+    else:
+        assert False, policy._target_
+    assert args.infer_best_of_n >= 1, args.infer_best_of_n
     assert value._target_ == VALUE_TARGET, value._target_
     assert prediction._target_ == PREDICTION_TARGET, prediction._target_
     assert policy.sparsity == 0.0 and value.sparsity == 0.0, (policy.sparsity, value.sparsity)
@@ -51,7 +58,9 @@ def head_config(args: DictConfig, action_dim: int) -> dict:
         "policy_block_num": policy.block_num,
         "denoising_time": float(policy.denoising_time),
         "denoising_steps": policy.denoising_steps,
-        "dacer_loss_weight": float(policy.dacer_loss_weight),
+        "policy_kind": policy_kind,
+        "policy_loss_weight": policy_loss_weight,
+        "infer_best_of_n": args.infer_best_of_n,
         "policy_detach_state": bool(policy.detach_state),
         "value_mixer_layers": value.mixer_layers,
         "value_mixer_heads": value.mixer_heads,
@@ -221,9 +230,7 @@ class JaxVLANetwork:
         prediction, self.stats = heads.init_meanflow(k_pred, state_dim, action_dim, cfg)
         self.params = {
             "encoder": init_encoder(k_enc, self.hidden_size, tokens_num, cfg),
-            "policy": heads.init_policy(
-                k_policy, state_dim, action_dim, cfg["policy_hidden_dim"], cfg["policy_block_num"]
-            ),
+            "policy": heads.init_policy(k_policy, state_dim, action_dim, cfg),
             "value": heads.init_value(k_value, state_dim, action_dim, cfg),
             "prediction": prediction,
         }
@@ -329,10 +336,16 @@ class JaxVLANetwork:
             cfg,
         )
         k_action, k_random = jax.random.split(key)
-        act = heads.get_action(params["policy"], k_action, state, self.gamma_features, cfg)
-        values = heads.value_forward(params["value"], state, act, cfg)
+        # 方策から infer_best_of_n 個の行動を引き、主の割引率（最後）の Q が最大のものを実行する
+        candidates_state = jnp.repeat(state, cfg["infer_best_of_n"], axis=0)
+        candidates = heads.get_action(
+            params["policy"], k_action, candidates_state, self.gamma_features, cfg
+        )
+        candidate_values = heads.value_forward(params["value"], candidates_state, candidates, cfg)
+        best = jnp.argmax(candidate_values[:, -1])
+        act, values = candidates[best], candidate_values[best]
         random_action = jax.random.uniform(k_random, act.shape) * 2.0 - 1.0
-        return jnp.where(warmup, random_action, act)[0], values[0], state[0]
+        return jnp.where(warmup, random_action, act), values, state[0]
 
     def infer(
         self,
