@@ -67,6 +67,7 @@ class VLAActorCriticWithActionValue(nn.Module):
         policy_head_factory,
         prediction_head_factory: Callable[..., LatentTDPredictionHead],
         critic_loss_weight: float,
+        infer_best_of_n: int,
         vla_config: DictConfig,
         use_lora_gdn: bool,
     ) -> None:
@@ -74,6 +75,8 @@ class VLAActorCriticWithActionValue(nn.Module):
         # 表現はバッファに保存するので、バッファから読む窓は今のステップだけでよい
         self.seq_len = 1
         self.critic_loss_weight = critic_loss_weight
+        assert infer_best_of_n >= 1, infer_best_of_n
+        self.infer_best_of_n = infer_best_of_n
         device = "cuda"
         action_dim = action_space_shape[0]
         self.encoder = VLMEncoder(
@@ -117,8 +120,15 @@ class VLAActorCriticWithActionValue(nn.Module):
         state = self.encoder.to_state(
             data.s_seq[:, -1], data.a_seq[:, -1], data.r_seq[:, -1], data.scalar_obs_seq[:, -1]
         )
-        action = self.policy_head.get_action(state)
-        value_report = self.value_head.value_report(self.value_head(state, action).output)
+        # 方策から infer_best_of_n 個の行動を引き、主の割引率（最後）の Q が最大のものを実行する。
+        # 1 なら方策の行動そのまま。学習（TD の目標と actor の損失）には使わない
+        candidates = self.policy_head.get_action(state.expand(self.infer_best_of_n, -1))
+        candidate_logits = self.value_head(
+            state.expand(self.infer_best_of_n, -1), candidates
+        ).output
+        best = self.value_head.to_values(candidate_logits)[:, -1].argmax()
+        action = candidates[best : best + 1]
+        value_report = self.value_head.value_report(candidate_logits[best : best + 1])
         if data.warmup:
             # バッファを貯めている間は一様乱数の行動を返す
             action = torch.rand_like(action) * 2.0 - 1.0

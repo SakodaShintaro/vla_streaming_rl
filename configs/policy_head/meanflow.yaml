@@ -1,0 +1,11 @@
+_target_: vla_streaming_rl.networks.modules.policy_head.MeanFlowPolicy
+_partial_: true
+hidden_dim: 512
+block_num: 1
+sparsity: ${sparsity}
+denoising_time: 0.9
+denoising_steps: 1
+mean_flow_loss_weight: 0.01
+detach_state: true
+gamma: ${gamma}
+multi_gammas: ${multi_gammas}

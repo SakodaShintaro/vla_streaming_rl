@@ -264,6 +264,194 @@ class DiffusionPolicy(nn.Module):
         return total_loss, info_dict
 
 
+class MeanFlowPolicy(nn.Module):
+    """:class:`DiffusionPolicy` を MeanFlow (Geng et al., arXiv:2505.13447) にしたもの。
+
+    DiffusionPolicy は時刻 t の瞬間の速度を学び、行動はノイズ（t = 0）から t = denoising_time まで
+    Euler の 1 ステップで作る。瞬間の速度での 1 ステップは流れが直線のときしか正しくない。
+    ここではネットワークに区間の終わりの時刻 t' も入力し、区間 [t, t'] の平均の速度
+    u(a_t, t, t') = (a_t' - a_t) / (t' - t) を学ぶ。行動は a_0 + denoising_time * u(a_0, 0,
+    denoising_time) の 1 ステップで、これは近似ではなく流れの上の点になる。
+
+    ネットワークの出力は DiffusionPolicy と同じく行動の予測 x（tanh で有界）で、
+    u = (x - a_t) / (1 - t) と読む。1 ステップの行動は (1 - denoising_time) * ノイズ +
+    denoising_time * x で、式の形は DiffusionPolicy と変わらない。
+
+    損失も DiffusionPolicy と同じ 2 項で、1 ステップの行動の -Q と、DACER2 (arXiv:2505.23426) の
+    Q の勾配から作った瞬間の速度 v への回帰。後者の回帰先を MeanFlow の恒等式
+    u(a_t, t, t') = v(a_t, t) + (t' - t) * d/dt u(a_t, t, t') にする（d/dt は t' を固定して流れに
+    沿った微分で、(da_t/dt, dt) = (v, 1) の方向微分。勾配は流さない）。t' = t ならこの回帰先は
+    DiffusionPolicy のものに一致する。
+
+    方策は割引率ごとに持つ（AMAGO の multi-gamma）。割引率の特徴を入力につないで条件づけ、
+    割引率 g の方策は割引率 g の価値を最大にするように学習し、環境で実行するのは主の割引率の
+    方策の行動だけ。
+    """
+
+    def __init__(
+        self,
+        state_dim: int,
+        action_dim: int,
+        token_dim: int,
+        hidden_dim: int,
+        block_num: int,
+        denoising_time: float,
+        sparsity: float,
+        denoising_steps: int,
+        mean_flow_loss_weight: float,
+        detach_state: bool,
+        gamma: float,
+        multi_gammas: list[float],
+    ) -> None:
+        super().__init__()
+        # 状態をトークンとしては読まないので、トークンの幅は使わない
+        del token_dim
+        self.detach_state = detach_state
+        time_embedding_size = 256
+        self.fc_in = nn.Linear(
+            state_dim + action_dim + 2 * time_embedding_size + GAMMA_EMBEDDING_SIZE, hidden_dim
+        )
+        self.fc_mid = nn.Sequential(*[SimbaBlock(hidden_dim) for _ in range(block_num)])
+        self.norm = nn.LayerNorm(hidden_dim, elementwise_affine=False)
+        self.fc_out = nn.Linear(hidden_dim, action_dim)
+        nn.init.zeros_(self.fc_out.weight)
+        nn.init.zeros_(self.fc_out.bias)
+        self.action_dim = action_dim
+        self.denoising_steps = denoising_steps
+        self.denoising_time = denoising_time
+        self.mean_flow_loss_weight = mean_flow_loss_weight
+        self.t_embedder = TimestepEmbedder(time_embedding_size)
+        self.interval_embedder = TimestepEmbedder(time_embedding_size)
+        self.sparse_mask = (
+            None if sparsity == 0.0 else apply_one_shot_pruning(self, overall_sparsity=sparsity)
+        )
+        self.register_buffer(
+            "gamma_features", _gamma_features(GAMMA_EMBEDDING_SIZE, gamma, multi_gammas)
+        )
+        self.num_gammas = self.gamma_features.size(0)
+
+    def forward(
+        self,
+        a: torch.Tensor,
+        t: torch.Tensor,
+        t_end: torch.Tensor,
+        state: torch.Tensor,
+        gamma_feature: torch.Tensor,
+    ) -> HeadOutput:
+        """
+        Args:
+            a: 時刻 t の行動 (B, action_dim)
+            t: 区間の始まりの時刻 (B,)。0 がノイズ、1 が行動
+            t_end: 区間の終わりの時刻 (B,)。t 以上
+            state: state embedding (B, state_dim)
+            gamma_feature: その行の方策の割引率の特徴 (B, GAMMA_EMBEDDING_SIZE)
+
+        Returns:
+            output は行動の予測 x (B, action_dim)。区間 [t, t_end] の平均の速度は (x - a) / (1 - t)
+        """
+        x = torch.cat(
+            [a, self.t_embedder(t), self.interval_embedder(t_end - t), state, gamma_feature], 1
+        )
+        x = self.norm(self.fc_mid(self.fc_in(x)))
+        activation = x
+        return HeadOutput(output=torch.tanh(self.fc_out(x)), activation=activation)
+
+    def _denoise(self, x: torch.Tensor, gamma_feature: torch.Tensor) -> torch.Tensor:
+        """状態 (B, state_dim) と割引率の特徴 (B, GAMMA_EMBEDDING_SIZE) の行ごとの行動
+        (B, action_dim)。ノイズから denoising_time まで、区間ごとの平均の速度で進む。"""
+        bs = x.size(0)
+        a_t = torch.randn(bs, self.action_dim, device=x.device)
+        dt = self.denoising_time / self.denoising_steps
+        for i in range(self.denoising_steps):
+            t = torch.full((bs,), i * dt, device=x.device)
+            pred = self.forward(a_t, t, t + dt, x, gamma_feature).output
+            a_t = a_t + dt * (pred - a_t) / (1.0 - i * dt)
+        # ノイズの分だけはみ出す行動を切り、critic が学習したことのない範囲を評価しないようにする
+        return a_t.clamp(-1.0, 1.0)
+
+    def get_action(self, x: torch.Tensor) -> torch.Tensor:
+        """主の割引率の方策の行動 (B, action_dim)。環境で実行するのはこれ。"""
+        return self._denoise(x, self.gamma_features[-1:].expand(x.size(0), -1))
+
+    def action_report(self, x: torch.Tensor) -> dict[str, float]:
+        """行動を選んだ分布の要約。この方策は分布を閉じた形で持たないので空。"""
+        return {}
+
+    def get_gamma_actions(self, x: torch.Tensor) -> torch.Tensor:
+        """割引率ごとの方策の行動 (B, num_gammas, action_dim)。最後が主の割引率。"""
+        return self._denoise(*_repeat_over_gammas(x, self.gamma_features)).view(
+            x.size(0), self.num_gammas, self.action_dim
+        )
+
+    def compute_actor_loss(
+        self,
+        state: torch.Tensor,
+        taken_action: torch.Tensor,
+        *,
+        value_head,
+    ) -> tuple[torch.Tensor, dict]:
+        """1 ステップの行動の -Q と、DACER2 の速度を瞬間の速度にした MeanFlow の恒等式への回帰。
+
+        割引率ごとの方策の行動を、それぞれの割引率の価値で評価して最大にする。
+        """
+        del taken_action
+        if self.detach_state:
+            state = state.detach()
+        action = self.get_gamma_actions(state)
+        B, G, action_dim = action.shape
+        device = action.device
+
+        for param in value_head.parameters():
+            param.requires_grad_(False)
+        policy_q = value_head.gamma_values(state, action)  # (B, G)
+        actor_loss = -policy_q.mean()
+        for param in value_head.parameters():
+            param.requires_grad_(True)
+
+        # 瞬間の速度 v は DiffusionPolicy と同じ DACER2 の式（Q の勾配から作り、ノルムで正規化して
+        # 時刻の重みを掛ける）。行は状態ごとに割引率の並びで続く (B * G, ...)
+        eps = 1e-4
+        t = torch.rand((B * G, 1), device=device) * (1 - eps) + eps
+        t_end = t + torch.rand_like(t) * (1.0 - t)
+        w_t = torch.exp(0.4 * t + (-1.8))
+
+        actions = action.view(B, G, -1).clone().detach().requires_grad_(True)
+        q_values = value_head.gamma_values(state, actions.view(B, G, action_dim))
+        q_grad = torch.autograd.grad(q_values.sum(), actions)[0].view(B * G, -1)
+        flat_actions = actions.detach().view(B * G, -1)
+
+        noise = torch.randn_like(flat_actions).clamp(-3.0, 3.0)
+        a_t = (1.0 - t) * noise + t * flat_actions
+        state_rep, gamma_feature = _repeat_over_gammas(state, self.gamma_features)
+        with torch.no_grad():
+            v = (1 - t) / t * q_grad + 1 / t * flat_actions
+            v = w_t * v / (v.norm(dim=1, keepdim=True) + 1e-8)
+        # 予測 x の、流れに沿った t の微分（t' は固定）。平均の速度 u = (x - a_t) / (1 - t) の
+        # 微分は (1 - t) * du/dt = dx/dt - v + u なので、行動の空間での回帰先は
+        # a_t + (1 - t) * (v + (t' - t) * du/dt) = a_t + (1 - t) * v + (t' - t) * (dx/dt - v + u)
+        pred_now, dpred_dt = torch.func.jvp(
+            lambda a_, t_: (
+                self.forward(a_, t_.squeeze(1), t_end.squeeze(1), state_rep, gamma_feature).output
+            ),
+            (a_t, t),
+            (v, torch.ones_like(t)),
+        )
+        with torch.no_grad():
+            u_now = (pred_now - a_t) / (1.0 - t)
+            target = a_t + (1 - t) * v + (t_end - t) * (dpred_dt - v + u_now)
+
+        pred = self.forward(a_t, t.squeeze(1), t_end.squeeze(1), state_rep, gamma_feature).output
+        mean_flow_loss = F.mse_loss(pred, target)
+        total_loss = actor_loss + mean_flow_loss * self.mean_flow_loss_weight
+
+        info_dict = {
+            "actor_loss": actor_loss.item(),
+            "mean_flow_loss": mean_flow_loss.item(),
+            "policy_q": policy_q.mean().item(),
+        }
+        return total_loss, info_dict
+
+
 class QF3Policy(nn.Module):
     """QF3 (Fast Flow RL with Filtered Q-Gradients, arXiv:2610.08789) の flow の方策。
 

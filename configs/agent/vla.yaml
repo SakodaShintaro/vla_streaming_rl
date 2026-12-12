@@ -14,6 +14,8 @@ lora_lr: 1e-5
 lora_beta1: 0.999
 weight_decay: 0.01
 streaming_update: false
+# 行動を選ぶとき、方策から引いてこの数の候補のうち主の割引率の Q が最大のものを実行する（1 なら方策の行動そのまま）
+infer_best_of_n: 1
 
 vla:
   model_id: Qwen/Qwen3.5-0.8B

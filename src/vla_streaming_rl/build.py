@@ -60,6 +60,7 @@ def build_vla(env: Env, args: DictConfig) -> tuple[VLAActorCriticWithActionValue
         policy_head_factory=hydra.utils.instantiate(args.policy_head),
         prediction_head_factory=hydra.utils.instantiate(args.prediction_head),
         critic_loss_weight=args.critic_loss_weight,
+        infer_best_of_n=args.infer_best_of_n,
         vla_config=args.vla,
         # LoRA 付きの GDN の層は streaming の更新の RTRL で学ぶので、そのときだけ持つ
         use_lora_gdn=args.streaming_update,
