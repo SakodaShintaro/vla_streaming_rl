@@ -1,9 +1,0 @@
-# ヘッドの種類（jax_vla/heads.py での名前）
-kind: mlp
-gamma: ${gamma}
-multi_gammas: ${multi_gammas}
-hidden_dim: 1024
-block_num: 1
-num_bins: 1
-sparsity: ${sparsity}
-detach_state: false

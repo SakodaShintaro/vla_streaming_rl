@@ -7,5 +7,3 @@ denoising_time: 0.9
 denoising_steps: 1
 mean_flow_loss_weight: 0.01
 detach_state: true
-gamma: ${gamma}
-multi_gammas: ${multi_gammas}

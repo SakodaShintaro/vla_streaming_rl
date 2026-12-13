@@ -10,7 +10,7 @@
     uv run python scripts/check_jax_vla.py --part encoder --steps 24 --window 4 \
         --overrides vla.fresh_window_steps=3
     uv run python scripts/check_jax_vla.py --part heads --steps 0 --window 0 \
-        --overrides policy_head=tanh value_head=simbav2 value_head.num_bins=51
+        --overrides policy_head=tanh value_head=hyperspherical value_head.num_bins=51
 """
 
 import argparse
@@ -471,10 +471,12 @@ def report_tree(name: str, ref_tree, out_tree) -> float:
     return report(name, ref, out)
 
 
-def reference_head(classes: dict, head_config):
+def reference_head(classes: dict, head_config, gamma: float, multi_gammas: list[float]):
     """config の kind が表す PyTorch の参照実装のヘッドを、config の残りの値で作る関数。"""
     kwargs = OmegaConf.to_container(head_config, resolve=True)
-    return functools.partial(classes[kwargs.pop("kind")], **kwargs)
+    return functools.partial(
+        classes[kwargs.pop("kind")], gamma=gamma, multi_gammas=multi_gammas, **kwargs
+    )
 
 
 def check_heads(overrides: list[str]) -> None:
@@ -512,15 +514,16 @@ def check_heads(overrides: list[str]) -> None:
         device="cuda",
     )
     state_dim = encoder.output_dim
-    policy = reference_head(POLICY_HEADS, cfg.policy_head)(
+    policy = reference_head(POLICY_HEADS, cfg.policy_head, hc["gamma"], hc["multi_gammas"])(
         state_dim=state_dim, action_dim=action_dim, token_dim=encoder.token_dim
     ).cuda()
-    value = reference_head(VALUE_HEADS, cfg.value_head)(
+    value = reference_head(VALUE_HEADS, cfg.value_head, hc["gamma"], hc["multi_gammas"])(
         in_channels=state_dim, action_dim=action_dim, token_dim=encoder.token_dim
     ).cuda()
-    prediction = reference_head(PREDICTION_HEADS, cfg.prediction_head)(
-        state_dim=state_dim, action_dim=action_dim
-    ).cuda()
+    prediction_kwargs = OmegaConf.to_container(cfg.prediction_head, resolve=True)
+    prediction = functools.partial(
+        PREDICTION_HEADS[prediction_kwargs.pop("kind")], **prediction_kwargs
+    )(state_dim=state_dim, action_dim=action_dim).cuda()
     torch.manual_seed(0)
     learned = [encoder.state_out_proj, encoder.token_mixer, policy, value, prediction]
     with torch.no_grad():

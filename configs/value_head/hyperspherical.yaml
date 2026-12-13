@@ -1,0 +1,7 @@
+# SimbaV2 の超球面上の価値ヘッド（入力は走りながら取る統計で正規化する）
+# ヘッドの種類（jax_vla/heads.py での名前。ファイル名と同じ）
+kind: hyperspherical
+hidden_dim: 1024
+block_num: 1
+num_bins: 1
+detach_state: false
