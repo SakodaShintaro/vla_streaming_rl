@@ -247,23 +247,6 @@ def simba_tensors(b) -> dict:
     return {"fc1": linear_tensors(b.net[1]), "fc2": linear_tensors(b.net[3])}
 
 
-def spatial_tensors(b) -> dict:
-    return {
-        "ln1": linear_tensors(b.ln1),
-        "ln2": linear_tensors(b.ln2),
-        "query": linear_tensors(b.attn.query),
-        "key": linear_tensors(b.attn.key),
-        "value": linear_tensors(b.attn.value),
-        "proj": linear_tensors(b.attn.proj),
-        "q_norm": linear_tensors(b.attn.q_norm),
-        "k_norm": linear_tensors(b.attn.k_norm),
-        "fc1": linear_tensors(b.mlp[0]),
-        "fc2": linear_tensors(b.mlp[2]),
-        "attn_gamma": b.attn_gamma,
-        "mlp_gamma": b.mlp_gamma,
-    }
-
-
 def timm_tensors(b) -> dict:
     assert b.attn.qkv.bias is None
     return {
@@ -309,13 +292,7 @@ def policy_tensors(policy, kind: str) -> tuple[dict, dict]:
 
 def value_tensors(value, kind: str) -> tuple[dict, dict]:
     stats = {"ranges": value.value_ranges}
-    if kind == "token":
-        params = {
-            **mlp_tensors(value),
-            "token_position": First(value.token_position),
-            "token_mixer": [spatial_tensors(b) for b in value.token_mixer],
-        }
-    elif kind == "mlp":
+    if kind == "mlp":
         params = mlp_tensors(value)
     elif kind == "hyperspherical":
         params = {
@@ -488,14 +465,12 @@ def check_heads(overrides: list[str]) -> None:
     from jax_vla_reference.value_head import (
         ActionValueHead,
         HypersphericalActionValueHead,
-        TokenActionValueHead,
     )
 
     from vla_streaming_rl.jax_vla import heads, network
 
     POLICY_HEADS = {"meanflow": MeanFlowPolicy, "tanh": TanhPolicy}
     VALUE_HEADS = {
-        "token": TokenActionValueHead,
         "mlp": ActionValueHead,
         "hyperspherical": HypersphericalActionValueHead,
     }

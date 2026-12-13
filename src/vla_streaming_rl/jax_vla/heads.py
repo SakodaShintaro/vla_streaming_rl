@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""方策・行動価値・予測のヘッドの JAX 版。
+"""方策・行動価値・予測のヘッド。どれを使うかは config の ``kind`` から決めた ``cfg["policy_kind"]`` /
+``cfg["value_kind"]`` / ``cfg["prediction_kind"]`` が決める。
 
-それぞれ networks/modules の次のクラスと同じ計算をする。どれを使うかは config の ``_target_`` から決めた
-``cfg["policy_kind"]`` / ``cfg["value_kind"]`` / ``cfg["prediction_kind"]`` が決める。
-
-- 方策（policy_head.py）: ``MeanFlowPolicy``（meanflow）と ``TanhPolicy``（tanh）。
-- 行動価値（value_head.py）: ``TokenActionValueHead``（token）、``ActionValueHead``（mlp）、
-  ``HypersphericalActionValueHead``（hyperspherical）。``num_bins`` が 2 以上なら HL-Gauss の分布の critic。
-- 予測（prediction_head.py）: ``MeanFlowPredictionHead``（meanflow）と ``LatentTDPredictionHead``（latent_td）。
+- 方策: MeanFlow の 1 ステップの方策（meanflow）と、tanh でつぶしたガウス分布の方策（tanh）。
+- 行動価値: 状態と行動をつないで MLP に通すもの（mlp）と、SimbaV2 の超球面上のもの（hyperspherical）。
+  ``num_bins`` が 2 以上なら HL-Gauss の分布の critic。
+- 予測: 次の状態を MeanFlow で生成するもの（meanflow）と、TD-JEPA（latent_td）。
 
 乱数は明示的な鍵で引く。勾配では学習しないが学習中に変わるもの（指数移動平均の統計、温度、分布の critic の
 値の範囲、入力の正規化の統計、目標の予測器）は、パラメータとは別の ``stats`` で持つ。
@@ -358,29 +356,7 @@ def init_value(key: jax.Array, state_dim: int, action_dim: int, cfg: dict) -> tu
     k_sparse, key = jax.random.split(key)
     # 分布の critic は、初めから収益の上限を覆う幅にして、範囲が学習の途中で広がらないようにする
     stats = {"ranges": jnp.full(num_gammas, DISTRIBUTIONAL_VALUE_RANGE if num_bins > 1 else 1.0)}
-    if cfg["value_kind"] == "token":
-        token_dim = cfg["token_dim"]
-        tokens_num = state_dim // token_dim + action_dim
-        keys = jax.random.split(key, 1 + block_num + cfg["value_mixer_layers"])
-        mlp = {
-            "fc_in": nn.init_xavier_linear(
-                keys[0], tokens_num * token_dim + action_dim, hidden_dim
-            ),
-            "fc_mid": [
-                nn.init_simba(k, hidden_dim, nn.init_xavier_linear) for k in keys[1 : 1 + block_num]
-            ],
-            "fc_out": nn.init_zero_linear(hidden_dim, out_dim),
-        }
-        # SparseInit は MLP にだけ掛かる（混ぜる層はその後に作られる）
-        params = {
-            **sparse_init(k_sparse, mlp, cfg["value_sparsity"]),
-            "token_position": jnp.zeros((tokens_num, token_dim)),
-            "token_mixer": [
-                nn.init_spatial_block(k, token_dim, cfg["value_mixer_layer_scale_init"])
-                for k in keys[1 + block_num :]
-            ],
-        }
-    elif cfg["value_kind"] == "mlp":
+    if cfg["value_kind"] == "mlp":
         keys = jax.random.split(key, 1 + block_num)
         params = sparse_init(
             k_sparse,
@@ -447,20 +423,7 @@ def value_logits(
     hyperspherical は入力の正規化の統計を持ち、``cfg["training"]`` なら読むたびにその入力で統計を進めて
     から正規化する。ほかは状態を変えない。"""
     B = x.shape[0]
-    if cfg["value_kind"] == "token":
-        token_dim = cfg["token_dim"]
-        state_tokens = nn.layer_norm(x, 1e-5).reshape(B, -1, token_dim)
-        tokens = (
-            jnp.concatenate([state_tokens, nn.fourier_embeds(token_dim, a)], 1)
-            + p["token_position"]
-        )
-        for block in p["token_mixer"]:
-            tokens = nn.spatial_block(block, tokens, cfg["value_mixer_heads"])
-        h = nn.linear(p["fc_in"], jnp.concatenate([tokens.reshape(B, -1), a], 1))
-        for block in p["fc_mid"]:
-            h = nn.simba(block, h)
-        flat = nn.linear(p["fc_out"], h)
-    elif cfg["value_kind"] == "mlp":
+    if cfg["value_kind"] == "mlp":
         h = nn.linear(p["fc_in"], jnp.concatenate([x, a], 1))
         for block in p["fc_mid"]:
             h = nn.simba(block, h)

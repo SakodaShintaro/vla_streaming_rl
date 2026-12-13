@@ -13,10 +13,6 @@ from jax_vla_reference.blocks import (
     SimbaBlock,
 )
 from jax_vla_reference.head_output import HeadOutput
-from jax_vla_reference.self_attention import (
-    SpatialTransformerBlock,
-    get_fourier_embeds_from_coordinates,
-)
 from jax_vla_reference.sparse_utils import apply_one_shot_pruning
 
 # 分布の critic のビンが覆う値の範囲の半幅。報酬の倍率 1 の 13-01 では、黄色 4 個（1.5 ずつ）と
@@ -291,90 +287,6 @@ class ActionValueHead(DistributionalValueHead):
         xa = torch.cat([x, a_flat], dim=1)
         h = self.norm(self.fc_mid(self.fc_in(xa)))
         output = self._shape_logits(self.fc_out(h))  # (B, num_gammas, num_bins)
-        return HeadOutput(output=output, activation=h)
-
-
-class TokenActionValueHead(DistributionalValueHead):
-    """状態のトークンに評価する行動のトークンを並べ、Transformer の層で混ぜてから MLP で読む critic。
-
-    状態 (B, state_dim) は ``token_dim`` 幅のトークンを平らに並べたものとして読み戻す。行動の
-    チャンクは成分ごとに sin/cos の特徴で1トークンにする（前の行動のトークンと同じ作り方）。
-    混ぜる層は :class:`SpatialTransformerBlock` で、位置の埋め込みは 0、残差は layer scale で
-    小さく始めるので、学習の始めは「状態のトークンと行動のトークンを並べて MLP で読む」のと
-    ほぼ同じ。注意が、どの行動がどの観測のトークンと関わるかを学ぶ分だけ育つ。
-
-    混ぜた後は、混ぜたトークンと行動の値そのものをつないで1本の MLP で読む。
-    """
-
-    def __init__(
-        self,
-        in_channels: int,
-        action_dim: int,
-        token_dim: int,
-        mixer_layers: int,
-        mixer_heads: int,
-        mixer_layer_scale_init: float,
-        hidden_dim: int,
-        block_num: int,
-        num_bins: int,
-        gamma: float,
-        multi_gammas: list[float],
-        sparsity: float,
-        detach_state: bool,
-    ) -> None:
-        super().__init__()
-        assert in_channels % token_dim == 0, (in_channels, token_dim)
-        # 補助の割引率を先に、主の割引率を最後に並べる
-        gammas = list(multi_gammas) + [gamma]
-        self.detach_state = detach_state
-        self.action_dim = action_dim
-        self.token_dim = token_dim
-        total_action_dim = action_dim
-        tokens_num = in_channels // token_dim + total_action_dim
-        mixed_dim = tokens_num * token_dim
-        out_dim = len(gammas) * num_bins
-
-        self.state_norm = nn.LayerNorm(in_channels, elementwise_affine=False)
-        # 混ぜたトークンと行動の値をつないで読む
-        self.fc_in = nn.Linear(mixed_dim + total_action_dim, hidden_dim)
-        self.fc_mid = nn.Sequential(*[SimbaBlock(hidden_dim) for _ in range(block_num)])
-        self.fc_out = nn.Linear(hidden_dim, out_dim)
-
-        self.apply(weights_init_)
-
-        nn.init.zeros_(self.fc_out.weight)
-        nn.init.zeros_(self.fc_out.bias)
-
-        self.sparse_mask = (
-            None if sparsity == 0.0 else apply_one_shot_pruning(self, overall_sparsity=sparsity)
-        )
-        self._init_value_dist(num_bins, gammas)
-
-        self.token_position = nn.Parameter(torch.zeros(1, tokens_num, token_dim))
-        self.token_mixer = nn.Sequential(
-            *[
-                SpatialTransformerBlock(token_dim, mixer_heads, tokens_num, mixer_layer_scale_init)
-                for _ in range(mixer_layers)
-            ]
-        )
-
-    def forward(self, x: torch.Tensor, a: torch.Tensor) -> HeadOutput:
-        """
-        Args:
-            x: state embedding (B, state_dim), state_dim // token_dim tokens laid flat
-            a: action (B, action_dim)
-        """
-        bs = a.size(0)
-        a_flat = a.view(bs, -1)  # (B, action_dim)
-        state_tokens = self.state_norm(x).view(bs, -1, self.token_dim)
-        action_tokens = get_fourier_embeds_from_coordinates(
-            self.token_dim, a.reshape(bs, 1, -1).to(x.dtype)
-        )[:, 0]  # (B, action_dim, token_dim)
-        tokens = torch.cat([state_tokens, action_tokens], dim=1) + self.token_position
-        mixed = self.token_mixer(tokens).flatten(start_dim=1)
-
-        h = self.fc_mid(self.fc_in(torch.cat([mixed, a_flat], dim=1)))
-        output = self._shape_logits(self.fc_out(h))
         return HeadOutput(output=output, activation=h)
 
 

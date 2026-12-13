@@ -25,7 +25,7 @@ from vla_streaming_rl.scalar_obs import STATE_SCALAR_INDICES
 sg = jax.lax.stop_gradient
 
 POLICY_KINDS = ("meanflow", "tanh")
-VALUE_KINDS = ("token", "mlp", "hyperspherical")
+VALUE_KINDS = ("mlp", "hyperspherical")
 PREDICTION_KINDS = ("meanflow", "latent_td")
 # 状態のパラメータの分け方。actor の最適化器が持つものと、critic（価値ヘッド）の最適化器が持つもの
 ACTOR_KEYS = ("encoder", "policy", "prediction")
@@ -79,16 +79,7 @@ def value_config(value: DictConfig) -> dict:
         "num_bins": value.num_bins,
         "value_detach_state": bool(value.detach_state),
     }
-    if kind == "token":
-        cfg.update(
-            {
-                "value_sparsity": float(value.sparsity),
-                "value_mixer_layers": value.mixer_layers,
-                "value_mixer_heads": value.mixer_heads,
-                "value_mixer_layer_scale_init": float(value.mixer_layer_scale_init),
-            }
-        )
-    elif kind == "mlp":
+    if kind == "mlp":
         cfg["value_sparsity"] = float(value.sparsity)
     elif kind == "hyperspherical":
         pass
