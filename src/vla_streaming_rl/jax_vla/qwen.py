@@ -58,7 +58,7 @@ def load_dequantized_4bit(model_id: str) -> dict[str, np.ndarray]:
     import bitsandbytes
     import torch
 
-    from vla_streaming_rl.networks.modules.vlm_backbone import load_model
+    from vla_streaming_rl.vlm_backbone import load_model
 
     model, _ = load_model(model_id=model_id, load_in_4bit=True, device=torch.device("cuda"))
     weights = {

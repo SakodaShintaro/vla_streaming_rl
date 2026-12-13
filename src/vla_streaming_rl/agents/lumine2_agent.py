@@ -32,8 +32,8 @@ import torch
 from transformers import DynamicCache
 
 from vla_streaming_rl.agents.step_result import StepResult
-from vla_streaming_rl.networks.modules.vlm_backbone import load_model
 from vla_streaming_rl.render import overlay_caption
+from vla_streaming_rl.vlm_backbone import load_model
 
 USER_TURN = "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n"
 ASSISTANT_HEAD = "<|im_start|>assistant\n"

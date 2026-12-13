@@ -1,5 +1,5 @@
-_target_: vla_streaming_rl.networks.modules.policy_head.TanhPolicy
-_partial_: true
+# ヘッドの種類（jax_vla/heads.py での名前）
+kind: tanh
 hidden_dim: 512
 block_num: 1
 sparsity: ${sparsity}

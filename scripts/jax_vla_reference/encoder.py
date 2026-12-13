@@ -15,15 +15,15 @@ from transformers import DynamicCache
 from transformers.cache_utils import LinearAttentionCacheLayerMixin
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
 
-from vla_streaming_rl.jax_vla.encoder import IM_START, IMAGE_PLACEHOLDER, step_text_items
-from vla_streaming_rl.networks.modules.lora_gdn import LORA_TARGETS, LoRAGDNLayer
-from vla_streaming_rl.networks.modules.reward_embed import embed_reward
-from vla_streaming_rl.networks.modules.self_attention import (
+from jax_vla_reference.lora_gdn import LORA_TARGETS, LoRAGDNLayer
+from jax_vla_reference.reward_embed import embed_reward
+from jax_vla_reference.self_attention import (
     SpatialTransformerBlock,
     get_fourier_embeds_from_coordinates,
 )
-from vla_streaming_rl.networks.modules.vlm_backbone import load_model
+from vla_streaming_rl.jax_vla.encoder import IM_START, IMAGE_PLACEHOLDER, step_text_items
 from vla_streaming_rl.scalar_obs import STATE_SCALAR_INDICES
+from vla_streaming_rl.vlm_backbone import load_model
 
 
 class ExactPhaseRotaryEmbedding(Qwen3_5TextRotaryEmbedding):

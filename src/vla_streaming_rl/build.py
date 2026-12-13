@@ -1,48 +1,13 @@
 # SPDX-License-Identifier: MIT
-import hydra
+import numpy as np
 from gymnasium import Env
 from omegaconf import DictConfig
 
-from vla_streaming_rl.agents.cnn_agent import CNNAgent
 from vla_streaming_rl.agents.instruction import ENV_INSTRUCTIONS, TOPDOWN_INSTRUCTION
-from vla_streaming_rl.agents.siglip_agent import SiglipAgent
 from vla_streaming_rl.image_obs import image_obs_names
-from vla_streaming_rl.networks.cnn_actor_critic_with_action_value import (
-    CNNActorCriticWithActionValue,
-)
-from vla_streaming_rl.networks.siglip_actor_critic_with_action_value import (
-    SiglipActorCriticWithActionValue,
-)
+from vla_streaming_rl.jax_vla.agent import JaxVLAAgent
+from vla_streaming_rl.jax_vla.network import JaxVLANetwork
 from vla_streaming_rl.reward_scaler import build_reward_scaler
-
-
-def checkpoint_module(agent_type: str):
-    """重みと最適化器の状態の保存・読み込みとパラメータの数え方（save_checkpoint、load_checkpoint_weights、
-    load_optimizer_state、parameter_count）を持つモジュール。VLA は JAX の配列の木を、ほかは PyTorch の
-    state_dict を保存する。"""
-    if agent_type == "vla":
-        from vla_streaming_rl.jax_vla import checkpoint as jax_checkpoint
-
-        return jax_checkpoint
-    elif agent_type in ("siglip", "cnn"):
-        from vla_streaming_rl import checkpoint as torch_checkpoint
-
-        return torch_checkpoint
-    else:
-        raise AssertionError(f"Unknown agent_type: {agent_type}")
-
-
-def build_all(env: Env, args: DictConfig):
-    """config の agent が表すネットワークとエージェントを、どの入口のスクリプトでも同じように
-    つないだもの。"""
-    if args.agent_type == "vla":
-        return build_vla(env, args)
-    elif args.agent_type == "siglip":
-        return build_siglip(env, args)
-    elif args.agent_type == "cnn":
-        return build_cnn(env, args)
-    else:
-        raise AssertionError(f"Unknown agent_type: {args.agent_type}")
 
 
 def _instruction(env: Env, args: DictConfig) -> str:
@@ -52,14 +17,10 @@ def _instruction(env: Env, args: DictConfig) -> str:
     return instruction
 
 
-def build_vla(env: Env, args: DictConfig):
-    """凍結した VLM が観測を読む VLA（JAX で実装したもの）。"""
-    # JAX は VLA でしか使わないので、ほかのエージェントでは読み込まない
-    import numpy as np
-
-    from vla_streaming_rl.jax_vla.agent import JaxVLAAgent
-    from vla_streaming_rl.jax_vla.network import JaxVLANetwork
-
+def build_all(env: Env, args: DictConfig) -> tuple[JaxVLANetwork, JaxVLAAgent]:
+    """config が表すネットワークとエージェント（凍結した VLM が観測を読む VLA）を、どの入口のスクリプトでも
+    同じようにつないだもの。"""
+    assert args.agent_type == "vla", args.agent_type
     image_names = image_obs_names(env.observation_space)
     network = JaxVLANetwork(
         image_shapes=[env.observation_space[name].shape for name in image_names],
@@ -85,88 +46,11 @@ def build_vla(env: Env, args: DictConfig):
         lora_beta1=args.lora_beta1,
         weight_decay=args.weight_decay,
         buffer_size=args.replay_buffer.size,
-        buffer_device=args.replay_buffer.device,
         priority_alpha=args.replay_buffer.priority_alpha,
         priority_beta=args.replay_buffer.priority_beta,
         priority_epsilon=args.replay_buffer.priority_epsilon,
         reset_on_episode_end=args.reset_on_episode_end,
         streaming_update=args.streaming_update,
-        instruction=_instruction(env, args),
-    )
-    return network, agent
-
-
-def build_siglip(
-    env: Env, args: DictConfig
-) -> tuple[SiglipActorCriticWithActionValue, SiglipAgent]:
-    image_names = image_obs_names(env.observation_space)
-    instruction = _instruction(env, args)
-    network = SiglipActorCriticWithActionValue(
-        image_shapes=[env.observation_space[name].shape for name in image_names],
-        action_space_shape=env.action_space.shape,
-        value_head_factory=hydra.utils.instantiate(args.value_head),
-        policy_head_factory=hydra.utils.instantiate(args.policy_head),
-        prediction_head_factory=hydra.utils.instantiate(args.prediction_head),
-        critic_loss_weight=args.critic_loss_weight,
-        siglip_config=args.siglip,
-        reset_on_episode_end=args.reset_on_episode_end,
-    )
-    agent = SiglipAgent(
-        action_space=env.action_space,
-        image_names=image_names,
-        network=network,
-        normalizing_by_return=args.normalizing_by_return,
-        reward_scaler=build_reward_scaler(args.reward_scale_mode, args.fixed_reward_scale),
-        learning_starts=args.learning_starts,
-        batch_size=args.batch_size,
-        max_grad_norm=args.max_grad_norm,
-        use_done=args.use_done,
-        actor_lr=args.actor_lr,
-        critic_lr=args.critic_lr,
-        weight_decay=args.weight_decay,
-        buffer_size=args.replay_buffer.size,
-        buffer_device=args.replay_buffer.device,
-        priority_alpha=args.replay_buffer.priority_alpha,
-        priority_beta=args.replay_buffer.priority_beta,
-        priority_epsilon=args.replay_buffer.priority_epsilon,
-        instruction=instruction,
-        reset_on_episode_end=args.reset_on_episode_end,
-        streaming_update=args.streaming_update,
-        lora_lr=args.lora_lr,
-        lora_beta1=args.lora_beta1,
-    )
-    return network, agent
-
-
-def build_cnn(env: Env, args: DictConfig) -> tuple[CNNActorCriticWithActionValue, CNNAgent]:
-    image_names = image_obs_names(env.observation_space)
-    network = CNNActorCriticWithActionValue(
-        image_shapes=[env.observation_space[name].shape for name in image_names],
-        action_space_shape=env.action_space.shape,
-        value_head_factory=hydra.utils.instantiate(args.value_head),
-        policy_head_factory=hydra.utils.instantiate(args.policy_head),
-        prediction_head_factory=hydra.utils.instantiate(args.prediction_head),
-        critic_loss_weight=args.critic_loss_weight,
-        cnn_config=args.cnn,
-    )
-    agent = CNNAgent(
-        action_space=env.action_space,
-        image_names=image_names,
-        network=network,
-        normalizing_by_return=args.normalizing_by_return,
-        reward_scaler=build_reward_scaler(args.reward_scale_mode, args.fixed_reward_scale),
-        learning_starts=args.learning_starts,
-        batch_size=args.batch_size,
-        max_grad_norm=args.max_grad_norm,
-        use_done=args.use_done,
-        actor_lr=args.actor_lr,
-        critic_lr=args.critic_lr,
-        weight_decay=args.weight_decay,
-        buffer_size=args.replay_buffer.size,
-        buffer_device=args.replay_buffer.device,
-        priority_alpha=args.replay_buffer.priority_alpha,
-        priority_beta=args.replay_buffer.priority_beta,
-        priority_epsilon=args.replay_buffer.priority_epsilon,
         instruction=_instruction(env, args),
     )
     return network, agent

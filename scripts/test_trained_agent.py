@@ -28,9 +28,10 @@ from pathlib import Path
 import yaml
 from omegaconf import DictConfig, OmegaConf
 
-from vla_streaming_rl.build import build_all, checkpoint_module
-from vla_streaming_rl.checkpoint import load_global_step
+from vla_streaming_rl.build import build_all
 from vla_streaming_rl.envs.animalai.curriculum import seen_in_training, training_levels
+from vla_streaming_rl.jax_vla import checkpoint
+from vla_streaming_rl.jax_vla.checkpoint import load_global_step
 from vla_streaming_rl.script_setup import disable_render_if_headless, resolve_seed, seed_everything
 from vla_streaming_rl.testbed import run_testbed
 from vla_streaming_rl.wrappers import make_env
@@ -74,7 +75,7 @@ def main(
     env.unwrapped.set_global_step(global_step)
 
     network, agent = build_all(env, args)
-    checkpoint_module(args.agent_type).load_checkpoint_weights(checkpoint_path, network)
+    checkpoint.load_checkpoint_weights(checkpoint_path, network)
     network.eval()
 
     run_testbed(

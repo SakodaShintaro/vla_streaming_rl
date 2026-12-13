@@ -10,15 +10,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from vla_streaming_rl.agents.cnn_agent import CNNAgent
-from vla_streaming_rl.agents.siglip_agent import SiglipAgent
 from vla_streaming_rl.episode_log import EpisodeRecord, save_episode_data
 from vla_streaming_rl.jax_vla.agent import JaxVLAAgent
 from vla_streaming_rl.render import render_frame
 
 
 def run_arena(
-    agent: JaxVLAAgent | SiglipAgent | CNNAgent,
+    agent: JaxVLAAgent,
     env,
     seed: int,
     render: bool,
@@ -68,7 +66,7 @@ def run_arena(
 
 
 def run_testbed(
-    agent: JaxVLAAgent | SiglipAgent | CNNAgent,
+    agent: JaxVLAAgent,
     env,
     seed: int,
     render: bool,

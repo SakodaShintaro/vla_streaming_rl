@@ -19,9 +19,10 @@ import wandb
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf
 
-from vla_streaming_rl.build import build_all, checkpoint_module
+from vla_streaming_rl.build import build_all
 from vla_streaming_rl.envs.animalai.curriculum import seen_in_training, training_levels
 from vla_streaming_rl.episode_log import EpisodeRecord, save_episode_data
+from vla_streaming_rl.jax_vla import checkpoint
 from vla_streaming_rl.render import render_frame
 from vla_streaming_rl.script_setup import disable_render_if_headless, resolve_seed, seed_everything
 from vla_streaming_rl.testbed import run_testbed
@@ -108,9 +109,7 @@ def write_success_rate(path: Path, curriculum: dict) -> None:
         f.write(f"all,{len(cleared)},{successes},{successes / len(cleared):.4f}\n")
 
 
-def load_resume_state(
-    resume_dir: Path, network, agent, env, checkpoint
-) -> tuple[TrainState, dict[str, float]]:
+def load_resume_state(resume_dir: Path, network, agent, env) -> tuple[TrainState, dict[str, float]]:
     """Restore weights / optimizer / counters / curriculum from a previous run dir,
     as ``save_checkpoint`` and ``save_train_state`` wrote them."""
     checkpoint.load_checkpoint_weights(resume_dir / "checkpoint.pt", network)
@@ -389,13 +388,10 @@ def main(args: DictConfig, exp_name: str, seed: int, result_dir: Path) -> None:
     # made before the network that carries the chain.
     network, agent = build_all(env, args)
 
-    checkpoint = checkpoint_module(args.agent_type)
     print(f"Parameter count: {checkpoint.parameter_count(network):,}")
 
     if args.resume_dir is not None:
-        state, best_score_per_arena = load_resume_state(
-            Path(args.resume_dir), network, agent, env, checkpoint
-        )
+        state, best_score_per_arena = load_resume_state(Path(args.resume_dir), network, agent, env)
         print(
             f"Resumed from {args.resume_dir}: "
             f"global_step={state.global_step} episode_id={state.episode_id}"

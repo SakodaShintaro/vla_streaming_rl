@@ -1,5 +1,5 @@
-_target_: vla_streaming_rl.networks.modules.prediction_head.MeanFlowPredictionHead
-_partial_: true
+# ヘッドの種類（jax_vla/heads.py での名前）
+kind: meanflow
 # 状態をトークンに分ける幅。エンコーダの token_dim と同じにする
 token_dim: 64
 # 速度を出す Transformer の幅、ブロックの数、注意のヘッドの数

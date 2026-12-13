@@ -8,14 +8,13 @@ from pathlib import Path
 
 import hydra
 import imageio
-import jax
 import numpy as np
-import torch
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf
 
-from vla_streaming_rl.build import build_all, checkpoint_module
-from vla_streaming_rl.checkpoint import load_global_step
+from vla_streaming_rl.build import build_all
+from vla_streaming_rl.jax_vla import checkpoint
+from vla_streaming_rl.jax_vla.checkpoint import load_global_step
 from vla_streaming_rl.render import render_frame
 from vla_streaming_rl.script_setup import resolve_seed, seed_everything
 from vla_streaming_rl.wrappers import make_env
@@ -45,7 +44,7 @@ def collect_arena(
     バッファを貯めている間とみなし、学習した方策で行動を決めない。"""
     obs, reset_info = env.reset(seed=seed, options={"arena_stem": arena_stem})
     result = agent.select_action(global_step, obs, 0.0, False, False, reset_info)
-    feature_list.append(features_to_numpy(agent.last_features))
+    feature_list.append(np.asarray(agent.last_features))
     xyz_list.append(reset_info["agent_xyz"])
     arena_list.append(arena_stem)
     episode_list.append(episode_id)
@@ -56,7 +55,7 @@ def collect_arena(
     while True:
         obs, reward, terminated, truncated, env_info = env.step(action)
         result = agent.select_action(global_step, obs, reward, terminated, truncated, env_info)
-        feature_list.append(features_to_numpy(agent.last_features))
+        feature_list.append(np.asarray(agent.last_features))
         xyz_list.append(env_info["agent_xyz"])
         arena_list.append(arena_stem)
         episode_list.append(episode_id)
@@ -69,17 +68,6 @@ def collect_arena(
 
     imageio.mimsave(str(video_path), frame_list, fps=10, macro_block_size=1)
     return action
-
-
-def features_to_numpy(features) -> np.ndarray:
-    """エージェントが最後の推論でヘッドに渡した状態 (state_dim,)。PyTorch のエージェントは (1, state_dim) の
-    テンソルで、JAX の VLA は (state_dim,) の配列で持つ。"""
-    if isinstance(features, torch.Tensor):
-        return features.squeeze(0).cpu().numpy()
-    elif isinstance(features, jax.Array):
-        return np.asarray(features)
-    else:
-        raise AssertionError(type(features))
 
 
 def main(args: DictConfig, result_dir: Path) -> None:
@@ -99,9 +87,7 @@ def main(args: DictConfig, result_dir: Path) -> None:
     env.unwrapped.set_global_step(global_step)
 
     network, agent = build_all(env, args)
-    checkpoint_module(args.agent_type).load_checkpoint_weights(
-        Path(args.resume_dir) / "checkpoint.pt", network
-    )
+    checkpoint.load_checkpoint_weights(Path(args.resume_dir) / "checkpoint.pt", network)
     network.eval()
 
     print(f"Collecting representations over {NUM_REPEATS} repeats of arena {ARENA_STEM}.")

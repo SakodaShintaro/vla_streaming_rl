@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 """VLA の学習する重みと最適化器の状態の保存と読み込み。
 
-ファイル名はほかのエージェントと同じ checkpoint.pt と optimizer.pt で、中身は numpy の配列の木を pickle したもの。
+ファイル名は checkpoint.pt と optimizer.pt で、中身は numpy の配列の木を pickle したもの。
 """
 
+import json
 import pickle
 from pathlib import Path
 
@@ -53,3 +54,10 @@ def load_optimizer_state(optimizer_path: Path, agent: JaxVLAAgent) -> None:
 
 def parameter_count(network: JaxVLANetwork) -> int:
     return network.parameter_count()
+
+
+def load_global_step(run_dir: Path) -> int:
+    """チェックポイントを書いたときの学習ステップ（train_state.json から）。"""
+    train_state_path = run_dir / "train_state.json"
+    assert train_state_path.exists(), f"{train_state_path} not found"
+    return int(json.loads(train_state_path.read_text())["global_step"])

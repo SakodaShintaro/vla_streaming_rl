@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 from timm.models.vision_transformer import Block
 
-from .blocks import SimbaBlock
+from jax_vla_reference.blocks import SimbaBlock
 
 
 class _MLP(nn.Module):

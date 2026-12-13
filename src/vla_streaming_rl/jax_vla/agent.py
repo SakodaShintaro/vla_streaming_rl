@@ -46,7 +46,6 @@ class JaxVLAAgent:
         lora_beta1: float,
         weight_decay: float,
         buffer_size: int,
-        buffer_device: str,
         priority_alpha: float,
         priority_beta: float,
         priority_epsilon: float,
@@ -54,8 +53,6 @@ class JaxVLAAgent:
         streaming_update: bool,
         instruction: str,
     ) -> None:
-        # バッファはホストのメモリに持つ
-        assert buffer_device == "cpu", buffer_device
         self.network = network
         self.image_names = image_names
         self.instruction = instruction

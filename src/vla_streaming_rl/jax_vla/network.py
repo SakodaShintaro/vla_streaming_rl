@@ -24,20 +24,9 @@ from vla_streaming_rl.scalar_obs import STATE_SCALAR_INDICES
 
 sg = jax.lax.stop_gradient
 
-_POLICY = "vla_streaming_rl.networks.modules.policy_head."
-_VALUE = "vla_streaming_rl.networks.modules.value_head."
-_PREDICTION = "vla_streaming_rl.networks.modules.prediction_head."
-# config の _target_ と、heads.py での種類の名前
-POLICY_KINDS = {_POLICY + "MeanFlowPolicy": "meanflow", _POLICY + "TanhPolicy": "tanh"}
-VALUE_KINDS = {
-    _VALUE + "TokenActionValueHead": "token",
-    _VALUE + "ActionValueHead": "mlp",
-    _VALUE + "HypersphericalActionValueHead": "hyperspherical",
-}
-PREDICTION_KINDS = {
-    _PREDICTION + "MeanFlowPredictionHead": "meanflow",
-    _PREDICTION + "LatentTDPredictionHead": "latent_td",
-}
+POLICY_KINDS = ("meanflow", "tanh")
+VALUE_KINDS = ("token", "mlp", "hyperspherical")
+PREDICTION_KINDS = ("meanflow", "latent_td")
 # 状態のパラメータの分け方。actor の最適化器が持つものと、critic（価値ヘッド）の最適化器が持つもの
 ACTOR_KEYS = ("encoder", "policy", "prediction")
 CRITIC_KEYS = ("value",)
@@ -47,7 +36,8 @@ HEAD_CLIP_KEYS = ("encoder", "value", "prediction")
 
 
 def policy_config(policy: DictConfig) -> dict:
-    kind = POLICY_KINDS[policy._target_]
+    kind = policy.kind
+    assert kind in POLICY_KINDS, kind
     cfg = {
         "policy_kind": kind,
         "policy_hidden_dim": policy.hidden_dim,
@@ -79,7 +69,8 @@ def policy_config(policy: DictConfig) -> dict:
 
 
 def value_config(value: DictConfig) -> dict:
-    kind = VALUE_KINDS[value._target_]
+    kind = value.kind
+    assert kind in VALUE_KINDS, kind
     assert value.num_bins >= 1, value.num_bins
     cfg = {
         "value_kind": kind,
@@ -107,7 +98,8 @@ def value_config(value: DictConfig) -> dict:
 
 
 def prediction_config(prediction: DictConfig, token_dim: int) -> dict:
-    kind = PREDICTION_KINDS[prediction._target_]
+    kind = prediction.kind
+    assert kind in PREDICTION_KINDS, kind
     cfg = {
         "prediction_kind": kind,
         "intrinsic_reward_weight": float(prediction.intrinsic_reward_weight),

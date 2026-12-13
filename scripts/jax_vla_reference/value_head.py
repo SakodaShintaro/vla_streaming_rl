@@ -5,10 +5,19 @@ import torch
 from hl_gauss_pytorch import HLGaussLoss
 from torch import nn
 
-from .blocks import HyperLERPBlock, HypersphericalEmbedding, NormedLinear, Scaler, SimbaBlock
-from .head_output import HeadOutput
-from .self_attention import SpatialTransformerBlock, get_fourier_embeds_from_coordinates
-from .sparse_utils import apply_one_shot_pruning
+from jax_vla_reference.blocks import (
+    HyperLERPBlock,
+    HypersphericalEmbedding,
+    NormedLinear,
+    Scaler,
+    SimbaBlock,
+)
+from jax_vla_reference.head_output import HeadOutput
+from jax_vla_reference.self_attention import (
+    SpatialTransformerBlock,
+    get_fourier_embeds_from_coordinates,
+)
+from jax_vla_reference.sparse_utils import apply_one_shot_pruning
 
 # 分布の critic のビンが覆う値の範囲の半幅。報酬の倍率 1 の 13-01 では、黄色 4 個（1.5 ずつ）と
 # 合格の緑（2.5）で収益の上限が 8.5 なので、それを覆う幅にする

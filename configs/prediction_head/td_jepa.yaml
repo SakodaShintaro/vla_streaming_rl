@@ -1,5 +1,5 @@
-_target_: vla_streaming_rl.networks.modules.prediction_head.LatentTDPredictionHead
-_partial_: true
+# ヘッドの種類（jax_vla/heads.py での名前）
+kind: latent_td
 predictor_hidden_dim: 512
 predictor_block_num: 2
 detach_predictor: false

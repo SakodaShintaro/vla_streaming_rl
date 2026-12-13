@@ -5,10 +5,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .blocks import SimbaBlock
-from .head_output import HeadOutput
-from .self_attention import get_fourier_embeds_from_coordinates
-from .sparse_utils import apply_one_shot_pruning
+from jax_vla_reference.blocks import SimbaBlock
+from jax_vla_reference.head_output import HeadOutput
+from jax_vla_reference.self_attention import get_fourier_embeds_from_coordinates
+from jax_vla_reference.sparse_utils import apply_one_shot_pruning
 
 # 割引率の特徴の幅（状態をトークンとして読まない方策で、入力につなぐ分）
 GAMMA_EMBEDDING_SIZE = 64

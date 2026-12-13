@@ -1,5 +1,5 @@
-_target_: vla_streaming_rl.networks.modules.value_head.ActionValueHead
-_partial_: true
+# ヘッドの種類（jax_vla/heads.py での名前）
+kind: mlp
 gamma: ${gamma}
 multi_gammas: ${multi_gammas}
 hidden_dim: 1024

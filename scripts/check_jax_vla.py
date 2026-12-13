@@ -31,6 +31,7 @@ from vla_streaming_rl.script_setup import setup_runtime
 
 setup_runtime()
 
+import functools
 import sys
 
 import jax
@@ -59,7 +60,7 @@ def report(name: str, ref: np.ndarray, out: np.ndarray) -> float:
 
 
 def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
-    from jax_vla_reference import ReferenceEncoder
+    from jax_vla_reference.encoder import ReferenceEncoder
 
     from vla_streaming_rl.jax_vla.encoder import StreamEncoder
 
@@ -470,14 +471,33 @@ def report_tree(name: str, ref_tree, out_tree) -> float:
     return report(name, ref, out)
 
 
+def reference_head(classes: dict, head_config):
+    """config の kind が表す PyTorch の参照実装のヘッドを、config の残りの値で作る関数。"""
+    kwargs = OmegaConf.to_container(head_config, resolve=True)
+    return functools.partial(classes[kwargs.pop("kind")], **kwargs)
+
+
 def check_heads(overrides: list[str]) -> None:
     """ヘッドとエンコーダの学習する部分。PyTorch の重みを乱してから写し、状態の作り方と、同じ乱数での
     ヘッドの損失（損失、記録、TD 誤差、全パラメータと状態についての勾配、進めたヘッドの状態）を比べる。"""
-    import hydra
-    from jax_vla_reference import ReferenceEncoder
+    from jax_vla_reference.encoder import ReferenceEncoder
+    from jax_vla_reference.policy_head import MeanFlowPolicy, TanhPolicy, _gamma_features
+    from jax_vla_reference.prediction_head import LatentTDPredictionHead, MeanFlowPredictionHead
+    from jax_vla_reference.value_head import (
+        ActionValueHead,
+        HypersphericalActionValueHead,
+        TokenActionValueHead,
+    )
 
     from vla_streaming_rl.jax_vla import heads, network
-    from vla_streaming_rl.networks.modules.policy_head import _gamma_features
+
+    POLICY_HEADS = {"meanflow": MeanFlowPolicy, "tanh": TanhPolicy}
+    VALUE_HEADS = {
+        "token": TokenActionValueHead,
+        "mlp": ActionValueHead,
+        "hyperspherical": HypersphericalActionValueHead,
+    }
+    PREDICTION_HEADS = {"meanflow": MeanFlowPredictionHead, "latent_td": LatentTDPredictionHead}
 
     torch.set_float32_matmul_precision("highest")
     jax.config.update("jax_default_matmul_precision", "highest")
@@ -492,13 +512,13 @@ def check_heads(overrides: list[str]) -> None:
         device="cuda",
     )
     state_dim = encoder.output_dim
-    policy = hydra.utils.instantiate(cfg.policy_head)(
+    policy = reference_head(POLICY_HEADS, cfg.policy_head)(
         state_dim=state_dim, action_dim=action_dim, token_dim=encoder.token_dim
     ).cuda()
-    value = hydra.utils.instantiate(cfg.value_head)(
+    value = reference_head(VALUE_HEADS, cfg.value_head)(
         in_channels=state_dim, action_dim=action_dim, token_dim=encoder.token_dim
     ).cuda()
-    prediction = hydra.utils.instantiate(cfg.prediction_head)(
+    prediction = reference_head(PREDICTION_HEADS, cfg.prediction_head)(
         state_dim=state_dim, action_dim=action_dim
     ).cuda()
     torch.manual_seed(0)
@@ -664,10 +684,11 @@ def check_heads(overrides: list[str]) -> None:
 def check_lora(steps: int) -> None:
     """LoRA 付きの GDN の層 1 つを、長さの違うステップで読み続け、出力・状態・RTRL の感度・LoRA の B の
     勾配（感度との縮約を含む）を LoRAGDNLayer と比べる。"""
+    from jax_vla_reference.lora_gdn import LORA_TARGETS, LoRAGDNLayer
+
     from vla_streaming_rl.jax_vla import lora_gdn
     from vla_streaming_rl.jax_vla.encoder import pad_length
-    from vla_streaming_rl.networks.modules.lora_gdn import LORA_TARGETS, LoRAGDNLayer
-    from vla_streaming_rl.networks.modules.vlm_backbone import load_model
+    from vla_streaming_rl.vlm_backbone import load_model
 
     torch.set_float32_matmul_precision("highest")
     jax.config.update("jax_default_matmul_precision", "highest")

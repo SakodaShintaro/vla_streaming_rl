@@ -1,5 +1,5 @@
-_target_: vla_streaming_rl.networks.modules.value_head.TokenActionValueHead
-_partial_: true
+# ヘッドの種類（jax_vla/heads.py での名前）
+kind: token
 gamma: ${gamma}
 multi_gammas: ${multi_gammas}
 mixer_layers: 2
