@@ -1,4 +1,9 @@
 # SPDX-License-Identifier: MIT
+"""scripts/check_jax_vla.py が JAX 版の VLA と比べる、エンコーダの PyTorch（transformers）の実装。
+
+学習や推論には使わない。凍結した VLM の読み方（流れの積み方、読み直し、LoRA 付きの GDN の層）と、表現から
+状態を作る計算の、照合の基準。"""
+
 import math
 from collections import deque
 
@@ -10,6 +15,7 @@ from transformers import DynamicCache
 from transformers.cache_utils import LinearAttentionCacheLayerMixin
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
 
+from vla_streaming_rl.jax_vla.encoder import IM_START, IMAGE_PLACEHOLDER, step_text_items
 from vla_streaming_rl.networks.modules.lora_gdn import LORA_TARGETS, LoRAGDNLayer
 from vla_streaming_rl.networks.modules.reward_embed import embed_reward
 from vla_streaming_rl.networks.modules.self_attention import (
@@ -17,33 +23,7 @@ from vla_streaming_rl.networks.modules.self_attention import (
     get_fourier_embeds_from_coordinates,
 )
 from vla_streaming_rl.networks.modules.vlm_backbone import load_model
-from vla_streaming_rl.scalar_obs import SCALAR_OBS_NAMES
-
-# VLM のチャットテンプレートの書式
-IM_START = "<|im_start|>"
-IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
-
-# 状態に数値のまま入れるスカラーの観測の、SCALAR_OBS_NAMES での位置。global_step は
-# エピソードの中の状況を表さず、学習の間ずっと増え続けるので入れない
-STATE_SCALAR_INDICES = [
-    index for index, name in enumerate(SCALAR_OBS_NAMES) if name != "global_step"
-]
-
-
-def step_text_items(
-    scalar_obs: np.ndarray, prev_action: np.ndarray, reward: float
-) -> list[tuple[str, str]]:
-    """ステップの文の項目ごとの (名前, 書いた文字列)。文はこれを ", " でつないだもの。"""
-    return [
-        (
-            "previous_action",
-            "previous_action: [" + ", ".join(f"{value:.2f}" for value in prev_action) + "]",
-        ),
-        ("reward", f"reward: {reward:.4f}"),
-    ] + [
-        (SCALAR_OBS_NAMES[index], f"{SCALAR_OBS_NAMES[index]}: {scalar_obs[index]:.2f}")
-        for index in STATE_SCALAR_INDICES
-    ]
+from vla_streaming_rl.scalar_obs import STATE_SCALAR_INDICES
 
 
 class ExactPhaseRotaryEmbedding(Qwen3_5TextRotaryEmbedding):
@@ -70,7 +50,7 @@ class ExactPhaseRotaryEmbedding(Qwen3_5TextRotaryEmbedding):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
-class VLMEncoder(nn.Module):
+class ReferenceEncoder(nn.Module):
     """画像の並びと指示の文を凍結した VLM に読ませ、1ステップ分の状態を作るエンコーダ。
 
     処理は2段に分かれる。``represent`` はこのステップを VLM に読ませ、画像のトークンの表現

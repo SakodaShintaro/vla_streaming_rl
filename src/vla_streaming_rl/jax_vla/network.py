@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: MIT
-"""``VLAActorCriticWithActionValue`` の JAX 版。
+"""画像と指示の文から行動を出す VLA のネットワーク。
 
 凍結した VLM（``StreamEncoder``）が観測を読んで画像のトークンの表現を作り、学習する射影とトークンを混ぜる
 層が状態にして、方策・行動価値・予測のヘッドが読む。学習（リプレイの窓と、``streaming_update`` なら最新の
 窓）、推論、LoRA 付きの GDN の層の読みは、それぞれ 1 つの jit した関数にしてある。
 
-``streaming_update`` の LoRA の勾配は、PyTorch 版では前のティックの計算グラフから取る。ここでは前の
-ティックの LoRA 付きの層の入力・状態・感度と、そのときの LoRA の重み（1 回前の更新の重み）を残しておき、
-学習の中で層を読み直して勾配を取る。値は前のティックで読んだものと同じになる。
+``streaming_update`` の LoRA の勾配は、前のティックの読みについて取る。前のティックの LoRA 付きの層の
+入力・状態・感度と、そのときの LoRA の重み（1 回前の更新の重み）を残しておき、学習の中で層を読み直して
+勾配を取る。値は前のティックで読んだものと同じになる。
 """
 
 import math
@@ -20,59 +20,148 @@ from omegaconf import DictConfig
 
 from vla_streaming_rl.jax_vla import heads, lora_gdn, nn, qwen
 from vla_streaming_rl.jax_vla.encoder import StreamEncoder
-from vla_streaming_rl.networks.modules.vlm_encoder import STATE_SCALAR_INDICES
+from vla_streaming_rl.scalar_obs import STATE_SCALAR_INDICES
 
 sg = jax.lax.stop_gradient
 
-POLICY_TARGET = "vla_streaming_rl.networks.modules.policy_head.MeanFlowPolicy"
-VALUE_TARGET = "vla_streaming_rl.networks.modules.value_head.TokenActionValueHead"
-PREDICTION_TARGET = "vla_streaming_rl.networks.modules.prediction_head.MeanFlowPredictionHead"
+_POLICY = "vla_streaming_rl.networks.modules.policy_head."
+_VALUE = "vla_streaming_rl.networks.modules.value_head."
+_PREDICTION = "vla_streaming_rl.networks.modules.prediction_head."
+# config の _target_ と、heads.py での種類の名前
+POLICY_KINDS = {_POLICY + "MeanFlowPolicy": "meanflow", _POLICY + "TanhPolicy": "tanh"}
+VALUE_KINDS = {
+    _VALUE + "TokenActionValueHead": "token",
+    _VALUE + "ActionValueHead": "mlp",
+    _VALUE + "HypersphericalActionValueHead": "hyperspherical",
+}
+PREDICTION_KINDS = {
+    _PREDICTION + "MeanFlowPredictionHead": "meanflow",
+    _PREDICTION + "LatentTDPredictionHead": "latent_td",
+}
 # 状態のパラメータの分け方。actor の最適化器が持つものと、critic（価値ヘッド）の最適化器が持つもの
 ACTOR_KEYS = ("encoder", "policy", "prediction")
 CRITIC_KEYS = ("value",)
+# 勾配をまとめてクリップする組。方策ヘッドの勾配は残り（エンコーダ・価値ヘッド・予測ヘッド）とは別に
+# クリップする。方策ヘッドの補助の損失の勾配が大きくても、critic の勾配まで縮めないように
+HEAD_CLIP_KEYS = ("encoder", "value", "prediction")
+
+
+def policy_config(policy: DictConfig) -> dict:
+    kind = POLICY_KINDS[policy._target_]
+    cfg = {
+        "policy_kind": kind,
+        "policy_hidden_dim": policy.hidden_dim,
+        "policy_block_num": policy.block_num,
+        "policy_sparsity": float(policy.sparsity),
+        "policy_detach_state": bool(policy.detach_state),
+    }
+    if kind == "meanflow":
+        cfg.update(
+            {
+                "denoising_time": float(policy.denoising_time),
+                "denoising_steps": policy.denoising_steps,
+                "mean_flow_loss_weight": float(policy.mean_flow_loss_weight),
+            }
+        )
+    elif kind == "tanh":
+        assert policy.init_temperature > 0.0, policy.init_temperature
+        assert policy.temperature_lr > 0.0, policy.temperature_lr
+        cfg.update(
+            {
+                "target_entropy_scale": float(policy.target_entropy_scale),
+                "init_temperature": float(policy.init_temperature),
+                "temperature_lr": float(policy.temperature_lr),
+            }
+        )
+    else:
+        assert False, kind
+    return cfg
+
+
+def value_config(value: DictConfig) -> dict:
+    kind = VALUE_KINDS[value._target_]
+    assert value.num_bins >= 1, value.num_bins
+    cfg = {
+        "value_kind": kind,
+        "value_hidden_dim": value.hidden_dim,
+        "value_block_num": value.block_num,
+        "num_bins": value.num_bins,
+        "value_detach_state": bool(value.detach_state),
+    }
+    if kind == "token":
+        cfg.update(
+            {
+                "value_sparsity": float(value.sparsity),
+                "value_mixer_layers": value.mixer_layers,
+                "value_mixer_heads": value.mixer_heads,
+                "value_mixer_layer_scale_init": float(value.mixer_layer_scale_init),
+            }
+        )
+    elif kind == "mlp":
+        cfg["value_sparsity"] = float(value.sparsity)
+    elif kind == "hyperspherical":
+        pass
+    else:
+        assert False, kind
+    return cfg
+
+
+def prediction_config(prediction: DictConfig, token_dim: int) -> dict:
+    kind = PREDICTION_KINDS[prediction._target_]
+    cfg = {
+        "prediction_kind": kind,
+        "intrinsic_reward_weight": float(prediction.intrinsic_reward_weight),
+    }
+    if kind == "meanflow":
+        assert prediction.token_dim == token_dim, (prediction.token_dim, token_dim)
+        cfg.update(
+            {
+                "pred_token_dim": prediction.token_dim,
+                "pred_width": prediction.width,
+                "pred_block_num": prediction.block_num,
+                "pred_heads": prediction.heads,
+                "time_mu": float(prediction.time_mu),
+                "time_sigma": float(prediction.time_sigma),
+                "adaptive_c": float(prediction.adaptive_c),
+                "pred_loss_weight": float(prediction.loss_weight),
+            }
+        )
+    elif kind == "latent_td":
+        pred_gammas = [float(g) for g in prediction.gammas]
+        assert len(pred_gammas) >= 1 and all(0.0 <= g < 1.0 for g in pred_gammas), pred_gammas
+        cfg.update(
+            {
+                "pred_hidden_dim": prediction.predictor_hidden_dim,
+                "pred_block_num": prediction.predictor_block_num,
+                "detach_predictor": bool(prediction.detach_predictor),
+                "pred_gammas": pred_gammas,
+                "td_loss_weight": float(prediction.td_loss_weight),
+                "idm_loss_weight": float(prediction.idm_loss_weight),
+            }
+        )
+    else:
+        assert False, kind
+    return cfg
 
 
 def head_config(args: DictConfig, action_dim: int) -> dict:
     """config の policy_head / value_head / prediction_head と vla から、ヘッドの計算が使う値を集めたもの。"""
-    policy, value, prediction = args.policy_head, args.value_head, args.prediction_head
-    assert policy._target_ == POLICY_TARGET, policy._target_
     assert args.infer_best_of_n >= 1, args.infer_best_of_n
-    assert value._target_ == VALUE_TARGET, value._target_
-    assert prediction._target_ == PREDICTION_TARGET, prediction._target_
-    assert policy.sparsity == 0.0 and value.sparsity == 0.0, (policy.sparsity, value.sparsity)
-    assert value.num_bins == 1, value.num_bins
-    assert prediction.token_dim == args.vla.token_dim, (prediction.token_dim, args.vla.token_dim)
     return {
         "action_dim": action_dim,
         "token_dim": args.vla.token_dim,
         "gamma": float(args.gamma),
         "multi_gammas": [float(g) for g in args.multi_gammas],
         "critic_loss_weight": float(args.critic_loss_weight),
-        "policy_hidden_dim": policy.hidden_dim,
-        "policy_block_num": policy.block_num,
-        "denoising_time": float(policy.denoising_time),
-        "denoising_steps": policy.denoising_steps,
-        "mean_flow_loss_weight": float(policy.mean_flow_loss_weight),
         "infer_best_of_n": args.infer_best_of_n,
-        "policy_detach_state": bool(policy.detach_state),
-        "value_mixer_layers": value.mixer_layers,
-        "value_mixer_heads": value.mixer_heads,
-        "value_mixer_layer_scale_init": float(value.mixer_layer_scale_init),
-        "value_hidden_dim": value.hidden_dim,
-        "value_block_num": value.block_num,
-        "value_detach_state": bool(value.detach_state),
-        "pred_token_dim": prediction.token_dim,
-        "pred_width": prediction.width,
-        "pred_block_num": prediction.block_num,
-        "pred_heads": prediction.heads,
-        "time_mu": float(prediction.time_mu),
-        "time_sigma": float(prediction.time_sigma),
-        "adaptive_c": float(prediction.adaptive_c),
-        "pred_loss_weight": float(prediction.loss_weight),
-        "intrinsic_reward_weight": float(prediction.intrinsic_reward_weight),
+        **policy_config(args.policy_head),
+        **value_config(args.value_head),
+        **prediction_config(args.prediction_head, args.vla.token_dim),
         "mixer_layers": args.vla.token_mixer_layers,
         "mixer_heads": args.vla.token_mixer_heads,
         "mixer_layer_scale_init": float(args.vla.token_mixer_layer_scale_init),
+        # 学習モードか（入力の正規化の統計を、読むたびに進めるか）
+        "training": True,
     }
 
 
@@ -104,8 +193,10 @@ def to_state(
     scalar_obs: jax.Array,
     cfg: dict,
 ) -> jax.Array:
-    """``VLMEncoder.to_state``: 画像のトークンの表現 (B, P, hidden) と前の行動 (B, A)、報酬 (B, 1)、
-    スカラーの観測 (B, SCALAR_OBS_DIM) から、ヘッドが読む状態 (B, state_dim)。"""
+    """画像のトークンの表現 (B, P, hidden) を射影したものに、同じステップの前の行動 (B, A)、報酬 (B, 1)、
+    スカラーの観測 (B, SCALAR_OBS_DIM) をそれぞれトークンにしたものを並べ、トークンを混ぜる層に通して、
+    ヘッドが読む状態 (B, state_dim) にする。スカラーは sin/cos の特徴で 1 つずつ ``token_dim`` 幅のトークンに
+    する（周期の短い成分は小さい違いを別のベクトルにし、長い成分は大きい値のおおよその位置を表す）。"""
     token_dim = cfg["token_dim"]
     B = image.shape[0]
     projected = nn.linear(p["state_out_proj"], image.astype(jnp.float32))
@@ -133,29 +224,49 @@ def head_terms(
     weights: jax.Array,
     cfg: dict,
 ):
-    """``_head_terms``: 現在の状態（勾配あり）と次の状態、遷移の行動、報酬と終端 (B, 1)、重要度の重み
-    (B,) からヘッドの損失。損失、記録、TD 誤差 (B,)、進めた予測ヘッドの統計を返す。"""
+    """現在の状態（勾配あり）と次の状態、遷移の行動、報酬と終端 (B, 1)、重要度の重み
+    (B,) からヘッドの損失。損失、記録、TD 誤差 (B,)、進めたヘッドの状態を返す。"""
     k_next, k_pred, k_actor = jax.random.split(key, 3)
     next_state = sg(next_state)
+    # TD の目標は割引率ごとに、その割引率の方策の次の行動で作る。最後が主の割引率の方策の行動で、
+    # 状態の予測にはそれを使う
     next_gamma_actions = sg(
         heads.gamma_actions(params["policy"], k_next, next_state, features, cfg)
     )
-    next_q = sg(heads.gamma_values(params["value"], next_state, next_gamma_actions, cfg))
-    pred_loss, pred_info, intrinsic, new_stats = heads.meanflow_loss(
-        params["prediction"], stats, k_pred, state, action, next_state, cfg
+    next_q, value_stats = heads.gamma_values(
+        params["value"], stats["value"], next_state, next_gamma_actions, cfg
     )
-    reward = reward + intrinsic[:, None]
+    pred_loss, pred_info, intrinsic, prediction_stats = heads.prediction_loss(
+        params["prediction"],
+        stats["prediction"],
+        k_pred,
+        state,
+        action,
+        next_state,
+        next_gamma_actions[:, -1],
+        cfg,
+    )
+    # 内発報酬は遷移の報酬に足す。TD の目標にだけ入り、観測の文には入らない
+    reward = reward + sg(intrinsic)[:, None]
     gammas = jnp.asarray(heads.gamma_list(cfg["gamma"], cfg["multi_gammas"]), dtype=jnp.float32)
     target = sg(reward + (1 - done) * gammas[None] * next_q)
-    critic_loss, critic_info, td_error = heads.critic_loss(
-        params["value"], state, action, target, weights, cfg
+    critic_loss, critic_info, td_error, value_stats = heads.critic_loss(
+        params["value"], value_stats, state, action, target, weights, cfg
     )
-    actor_loss, actor_info = heads.actor_loss(
-        params["policy"], params["value"], k_actor, state, features, cfg
+    actor_loss, actor_info, policy_stats, value_stats = heads.actor_loss(
+        params["policy"],
+        params["value"],
+        stats["policy"],
+        value_stats,
+        k_actor,
+        state,
+        features,
+        cfg,
     )
     info = {f"losses/{k}": v for k, v in {**critic_info, **actor_info, **pred_info}.items()}
     loss = cfg["critic_loss_weight"] * critic_loss + actor_loss + pred_loss
-    return loss, info, td_error, new_stats
+    new_stats = {"policy": policy_stats, "value": value_stats, "prediction": prediction_stats}
+    return loss, info, td_error, sg(new_stats)
 
 
 def lora_image(const: dict, lora: list, scale: float, inputs: dict) -> jax.Array:
@@ -190,8 +301,6 @@ class JaxVLANetwork:
         seed: int,
     ) -> None:
         vla = args.vla
-        assert not vla.load_in_4bit
-        assert vla.fresh_window_steps == 0, vla.fresh_window_steps
         self.cfg = head_config(args, action_dim)
         cfg = self.cfg
         self.use_lora_gdn = use_lora_gdn
@@ -206,8 +315,10 @@ class JaxVLANetwork:
             vla.image_layer_stop,
             lora_start,
             vla.stream_window_steps,
+            vla.fresh_window_steps,
             vla.max_step_tokens,
             vla.max_prompt_tokens,
+            vla.load_in_4bit,
         )
         self.num_positions = self.encoder.num_positions
         self.hidden_size = self.encoder.hidden_size
@@ -220,13 +331,17 @@ class JaxVLANetwork:
 
         self.key = jax.random.PRNGKey(seed)
         k_enc, k_policy, k_value, k_pred, k_lora, self.key = jax.random.split(self.key, 6)
-        prediction, self.stats = heads.init_meanflow(k_pred, state_dim, action_dim, cfg)
+        policy, policy_stats = heads.init_policy(k_policy, state_dim, action_dim, cfg)
+        value, value_stats = heads.init_value(k_value, state_dim, action_dim, cfg)
+        prediction, prediction_stats = heads.init_prediction(k_pred, state_dim, action_dim, cfg)
         self.params = {
             "encoder": init_encoder(k_enc, self.hidden_size, tokens_num, cfg),
-            "policy": heads.init_policy(k_policy, state_dim, action_dim, cfg),
-            "value": heads.init_value(k_value, state_dim, action_dim, cfg),
+            "policy": policy,
+            "value": value,
             "prediction": prediction,
         }
+        # 勾配では学習しないが学習中に変わる、ヘッドの状態
+        self.stats = {"policy": policy_stats, "value": value_stats, "prediction": prediction_stats}
 
         # LoRA 付きの GDN の層の元の重み（凍結）、凍結した A、学習する LoRA
         self.lora_scale = vla.gdn_lora_alpha / vla.gdn_lora_rank
@@ -251,7 +366,7 @@ class JaxVLANetwork:
         self.previous_inputs: dict | None = None
         self.latest_inputs: dict | None = None
 
-        self._infer = jax.jit(self._infer_impl)
+        self._infer = jax.jit(lambda *inputs: self._infer_impl(cfg, *inputs))
         self._lora_represent = jax.jit(self._lora_represent_impl)
 
     # ------------------------------------------------------------ 表現
@@ -317,8 +432,7 @@ class JaxVLANetwork:
 
     # ------------------------------------------------------------ 推論
 
-    def _infer_impl(self, params, key, image, action, reward, scalar_obs, warmup):
-        cfg = self.cfg
+    def _infer_impl(self, cfg, params, value_stats, key, image, action, reward, scalar_obs, warmup):
         state = to_state(
             params["encoder"],
             self.frequencies,
@@ -334,11 +448,13 @@ class JaxVLANetwork:
         candidates = heads.get_action(
             params["policy"], k_action, candidates_state, self.gamma_features, cfg
         )
-        candidate_values = heads.value_forward(params["value"], candidates_state, candidates, cfg)
-        best = jnp.argmax(candidate_values[:, -1])
-        act, values = candidates[best], candidate_values[best]
+        logits, value_stats = heads.value_logits(
+            params["value"], value_stats, candidates_state, candidates, cfg
+        )
+        best = jnp.argmax(heads.to_values(logits, value_stats["ranges"], cfg)[:, -1])
+        act = candidates[best]
         random_action = jax.random.uniform(k_random, act.shape) * 2.0 - 1.0
-        return jnp.where(warmup, random_action, act), values, state[0]
+        return jnp.where(warmup, random_action, act), logits[best], state[0], value_stats
 
     def infer(
         self,
@@ -349,10 +465,11 @@ class JaxVLANetwork:
         warmup: bool,
     ) -> tuple[np.ndarray, dict, jax.Array]:
         """最新のステップの表現と前の行動・報酬（正規化したもの）・スカラーの観測から、行動 (A,)、価値の
-        記録、ヘッドが読んだ状態。"""
+        記録、ヘッドが読んだ状態。価値ヘッドが入力の正規化の統計を持つなら、学習モードではここでも進む。"""
         self.key, key = jax.random.split(self.key)
-        action, values, state = self._infer(
+        action, logits, state, self.stats["value"] = self._infer(
             self.params,
+            self.stats["value"],
             key,
             image,
             jnp.asarray(action, dtype=jnp.float32),
@@ -360,14 +477,8 @@ class JaxVLANetwork:
             jnp.asarray(scalar_obs, dtype=jnp.float32),
             jnp.asarray(warmup),
         )
-        action, values = jax.device_get((action, values))
-        report = {"value": float(values.mean())}
-        gammas = heads.gamma_list(self.cfg["gamma"], self.cfg["multi_gammas"])
-        if len(gammas) > 1:
-            report.update(
-                {f"value_g{g:.4f}": float(v) for g, v in zip(gammas, values, strict=True)}
-            )
-        return action, report, state
+        action, logits, ranges = jax.device_get((action, logits, self.stats["value"]["ranges"]))
+        return action, heads.value_report(logits, ranges, self.cfg), state
 
     # ------------------------------------------------------------ 学習
 
@@ -429,8 +540,14 @@ class JaxVLANetwork:
             grads, (info, td_error, new_stats) = jax.grad(loss_fn, has_aux=True)(
                 train, stats, key, batch, streaming, const
             )
-            head_grads, head_norm = nn.clip_by_global_norm(grads["params"], max_grad_norm)
+            head_grads, head_norm = nn.clip_by_global_norm(
+                split(grads["params"], HEAD_CLIP_KEYS), max_grad_norm
+            )
+            head_grads["policy"], policy_norm = nn.clip_by_global_norm(
+                grads["params"]["policy"], max_grad_norm
+            )
             info["losses/head_grad_norm"] = head_norm
+            info["losses/policy_grad_norm"] = policy_norm
             new_params = dict(params)
             new_opt_state = dict(opt_state)
             for name, opt, keys in (
@@ -460,4 +577,6 @@ class JaxVLANetwork:
         return sum(x.size for x in jax.tree.leaves((self.params, self.lora)))
 
     def eval(self) -> None:
-        """PyTorch のネットワークと同じ呼び方にするためのもの。JAX 版は学習と評価で計算が変わらない。"""
+        """評価モードにする。推論で、価値ヘッドの入力の正規化の統計を進めなくなる。"""
+        cfg = {**self.cfg, "training": False}
+        self._infer = jax.jit(lambda *inputs: self._infer_impl(cfg, *inputs))

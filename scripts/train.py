@@ -19,8 +19,7 @@ import wandb
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf
 
-from vla_streaming_rl import checkpoint as torch_checkpoint
-from vla_streaming_rl.build import build_all
+from vla_streaming_rl.build import build_all, checkpoint_module
 from vla_streaming_rl.envs.animalai.curriculum import seen_in_training, training_levels
 from vla_streaming_rl.episode_log import EpisodeRecord, save_episode_data
 from vla_streaming_rl.render import render_frame
@@ -107,18 +106,6 @@ def write_success_rate(path: Path, curriculum: dict) -> None:
             f.write(f"{level},{len(arenas)},{successes},{successes / len(arenas):.4f}\n")
         successes = sum(int(cleared[arena]) for arena in cleared)
         f.write(f"all,{len(cleared)},{successes},{successes / len(cleared):.4f}\n")
-
-
-def checkpoint_module(agent_type: str):
-    """重みと最適化器の状態の保存・読み込みとパラメータの数え方。JAX 版のエージェントは別のモジュールを使う。"""
-    if agent_type == "vla_jax":
-        from vla_streaming_rl.jax_vla import checkpoint as jax_checkpoint
-
-        return jax_checkpoint
-    elif agent_type in ("vla", "siglip", "cnn"):
-        return torch_checkpoint
-    else:
-        raise AssertionError(f"Unknown agent_type: {agent_type}")
 
 
 def load_resume_state(

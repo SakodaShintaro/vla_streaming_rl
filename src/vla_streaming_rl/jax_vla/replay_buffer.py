@@ -2,7 +2,7 @@
 """``vla_streaming_rl.replay_buffer.ReplayBuffer`` の numpy 版（ホストのメモリに持つ）。
 
 行の持ち方（行 t には、時刻 t に行動を選ぶ直前に見えるもの: 時刻 t の観測・報酬・終端と、時刻 t - 1 に選んだ
-行動）、窓の引き方（Prioritized Experience Replay の proportional 版）、引いてよい窓の条件は PyTorch 版と同じ。
+行動）、窓の引き方（Prioritized Experience Replay の proportional 版）、引いてよい窓の条件は ``ReplayBuffer`` と同じ。
 観測の表現は bf16 で持つ。
 """
 
@@ -67,7 +67,7 @@ class ReplayBuffer:
         }
 
     def valid_start_indices(self) -> np.ndarray:
-        """学習のバッチを引いてよい窓の先頭。PyTorch 版の ``valid_start_indices`` と同じ条件。"""
+        """学習のバッチを引いてよい窓の先頭。``ReplayBuffer.valid_start_indices`` と同じ条件。"""
         curr_size = self.num_stored()
         starts = np.arange(0, curr_size - self.seq_len + 1)
         state_slot = self.seq_len - 2

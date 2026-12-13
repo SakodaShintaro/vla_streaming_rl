@@ -23,8 +23,8 @@ import numpy as np
 from omegaconf import OmegaConf
 from test_trained_agent import load_wandb_config
 
-from vla_streaming_rl.build import build_all
-from vla_streaming_rl.checkpoint import load_checkpoint_weights, load_global_step
+from vla_streaming_rl.build import build_all, checkpoint_module
+from vla_streaming_rl.checkpoint import load_global_step
 from vla_streaming_rl.scalar_obs import read_scalar_obs
 from vla_streaming_rl.script_setup import seed_everything
 from vla_streaming_rl.wrappers import make_env
@@ -55,7 +55,7 @@ def main(checkpoint_path: Path, games: int, seed: int) -> None:
     env.unwrapped.set_global_step(global_step)
 
     network, agent = build_all(env, cfg)
-    load_checkpoint_weights(checkpoint_path, network)
+    checkpoint_module(cfg.agent_type).load_checkpoint_weights(checkpoint_path, network)
     network.eval()
     (out_dir / "instruction.txt").write_text(agent.instruction)
 

@@ -21,6 +21,12 @@ SCALAR_OBS_NAMES = (
 )
 SCALAR_OBS_DIM = len(SCALAR_OBS_NAMES)
 
+# 状態に数値のまま入れるスカラーの観測の、SCALAR_OBS_NAMES での位置。global_step は
+# エピソードの中の状況を表さず、学習の間ずっと増え続けるので入れない
+STATE_SCALAR_INDICES = [
+    index for index, name in enumerate(SCALAR_OBS_NAMES) if name != "global_step"
+]
+
 
 def read_scalar_obs(obs: dict[str, Any]) -> np.ndarray:
     """観測の dict から、``SCALAR_OBS_NAMES`` の並びのベクトル (SCALAR_OBS_DIM,)。"""

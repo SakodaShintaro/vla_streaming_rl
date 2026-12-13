@@ -19,6 +19,8 @@ infer_best_of_n: 1
 
 vla:
   model_id: Qwen/Qwen3.5-0.8B
+  # true なら、VLM の線形写像の重みを bitsandbytes の NF4 で 4 ビットに量子化して戻した値で読む
+  # （計算は 4 ビットで読んだモデルと同じ。重みは戻した値で持つので、メモリは減らない）
   load_in_4bit: false
   # 画像のトークンの位置の活性を平均する層の範囲 [image_layer_start, image_layer_stop)。
   # 0 は言語モデルに入る前の埋め込み（ViT の出力そのもの）で、null は最後の層まで。
@@ -47,6 +49,12 @@ vla:
   # 1 回の順伝播で読み直す（GDN の層の再帰状態も持ち越さず、stream_window_steps は使わない）。
   # 0 なら stream_window_steps に従って流れを積み続ける
   fresh_window_steps: 0
+  # 1 ステップ（前の行動・報酬・スカラーの観測の文と画像）のトークンの数の上限。full attention の層の KV の
+  # スロットを (stream_window_steps + 1) * max_step_tokens 個（fresh_window_steps が 1 以上なら
+  # fresh_window_steps * max_step_tokens 個）先に確保する
+  max_step_tokens: 256
+  # 指示の文のトークンの数の上限（KV の指示の文の領域の大きさ）
+  max_prompt_tokens: 512
   # streaming_update なら、ヘッドが読む層（image_layer_start の1層）の直前の num_lora_gdn_layers 層の
   # GDN に LoRA を付け、その LoRA を RTRL で学ぶ（2層以上では層ごとに閉じた近似）
   # LoRA 付きの GDN の層の数。image_layer_start が 23 なら 3 で層 20〜22（言語モデルの確認では3層で初めて記憶が効いた）

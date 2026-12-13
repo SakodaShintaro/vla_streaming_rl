@@ -424,7 +424,6 @@ class TanhPolicy(nn.Module):
         actor_loss = (temperature * log_prob - policy_q).mean()
         info_dict = {
             "actor_loss": actor_loss.item(),
-            "dacer_loss": 0.0,
             "policy_q": policy_q.mean().item(),
             "entropy": -log_prob.mean().item(),
             "temperature": temperature.item(),

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""JAX 版の VLA の学習する重みと最適化器の状態の保存と読み込み。
+"""VLA の学習する重みと最適化器の状態の保存と読み込み。
 
-ファイル名は PyTorch 版と同じ checkpoint.pt と optimizer.pt で、中身は numpy の配列の木を pickle したもの。
+ファイル名はほかのエージェントと同じ checkpoint.pt と optimizer.pt で、中身は numpy の配列の木を pickle したもの。
 """
 
 import pickle

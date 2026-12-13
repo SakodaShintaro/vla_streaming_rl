@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: MIT
 """方策・行動価値・予測のヘッドの JAX 版。
 
-それぞれ networks/modules の次のクラスと同じ計算をする（既定の config の組み合わせだけを移植している）。
+それぞれ networks/modules の次のクラスと同じ計算をする。どれを使うかは config の ``_target_`` から決めた
+``cfg["policy_kind"]`` / ``cfg["value_kind"]`` / ``cfg["prediction_kind"]`` が決める。
 
-- ``MeanFlowPolicy``（policy_head.py）: 区間の平均の速度を学ぶ 1 ステップの方策と、DACER2 の速度を使う損失。
-- ``TokenActionValueHead``（value_head.py）: 状態のトークンと行動のトークンを混ぜて読むスカラーの critic
-  （``num_bins`` は 1 だけ）。
-- ``MeanFlowPredictionHead``（prediction_head.py）: 次の状態を MeanFlow で生成する予測ヘッドと内発報酬。
+- 方策（policy_head.py）: ``MeanFlowPolicy``（meanflow）と ``TanhPolicy``（tanh）。
+- 行動価値（value_head.py）: ``TokenActionValueHead``（token）、``ActionValueHead``（mlp）、
+  ``HypersphericalActionValueHead``（hyperspherical）。``num_bins`` が 2 以上なら HL-Gauss の分布の critic。
+- 予測（prediction_head.py）: ``MeanFlowPredictionHead``（meanflow）と ``LatentTDPredictionHead``（latent_td）。
 
-乱数は明示的な鍵で引く。指数移動平均などの学習中に変わる統計は、パラメータとは別の ``stats`` で持つ。
+乱数は明示的な鍵で引く。勾配では学習しないが学習中に変わるもの（指数移動平均の統計、温度、分布の critic の
+値の範囲、入力の正規化の統計、目標の予測器）は、パラメータとは別の ``stats`` で持つ。
 """
 
 import math
@@ -44,6 +46,28 @@ def repeat_over_gammas(x: jax.Array, features: jax.Array) -> tuple[jax.Array, ja
     return jnp.repeat(x, G, axis=0), jnp.tile(features, (x.shape[0], 1))
 
 
+def sparse_init(key: jax.Array, tree, sparsity: float):
+    """``apply_one_shot_pruning``（SparseInit）: 木の中の線形写像の重み ``w`` (out, in) のそれぞれで、出力の
+    ユニットごとに入力の ``sparsity`` の割合を乱数で選んで 0 にする。初期化のときに 1 回だけ掛ける。"""
+    if sparsity == 0.0:
+        return tree
+    paths = [path for path, _ in jax.tree_util.tree_leaves_with_path(tree)]
+    keys = iter(jax.random.split(key, len(paths)))
+
+    def prune(path, leaf):
+        k = next(keys)
+        name = path[-1].key if isinstance(path[-1], jax.tree_util.DictKey) else None
+        if name != "w" or leaf.ndim != 2:
+            return leaf
+        out_dim, fan_in = leaf.shape
+        zeros = int(sparsity * fan_in)
+        order = jnp.argsort(jax.random.uniform(k, (out_dim, fan_in)), axis=1)
+        mask = jnp.ones((out_dim, fan_in)).at[jnp.arange(out_dim)[:, None], order[:, :zeros]].set(0)
+        return leaf * mask
+
+    return jax.tree_util.tree_map_with_path(prune, tree)
+
+
 # ---------------------------------------------------------------- 方策
 
 
@@ -54,37 +78,55 @@ def timestep_embedding(t: jax.Array, dim: int) -> jax.Array:
     return jnp.concatenate([jnp.cos(args), jnp.sin(args)], -1)
 
 
-def init_policy(key: jax.Array, state_dim: int, action_dim: int, cfg: dict) -> dict:
-    hidden_dim, block_num = cfg["policy_hidden_dim"], cfg["policy_block_num"]
-    keys = jax.random.split(key, block_num + 5)
-    return {
-        "fc_in": nn.init_linear(
-            keys[0],
-            state_dim + action_dim + 2 * TIME_EMBEDDING_SIZE + GAMMA_EMBEDDING_SIZE,
-            hidden_dim,
-        ),
-        "fc_mid": [nn.init_simba(k, hidden_dim, nn.init_linear) for k in keys[5:]],
-        "fc_out": nn.init_zero_linear(hidden_dim, action_dim),
-        # 時刻 t の特徴
-        "t1": nn.init_linear(keys[1], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
-        "t2": nn.init_linear(keys[2], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
-        # 区間の長さ t' - t の特徴
-        "i1": nn.init_linear(keys[3], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
-        "i2": nn.init_linear(keys[4], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
-    }
-
-
 def embed_time(first: dict, second: dict, t: jax.Array) -> jax.Array:
     return nn.linear(
         second, jax.nn.silu(nn.linear(first, timestep_embedding(t, TIME_EMBEDDING_SIZE)))
     )
 
 
+def init_policy(key: jax.Array, state_dim: int, action_dim: int, cfg: dict) -> tuple[dict, dict]:
+    """方策のパラメータと、学習中に変わる状態（tanh の温度）。"""
+    hidden_dim, block_num = cfg["policy_hidden_dim"], cfg["policy_block_num"]
+    k_sparse, key = jax.random.split(key)
+    keys = jax.random.split(key, block_num + 5)
+    blocks = [nn.init_simba(k, hidden_dim, nn.init_linear) for k in keys[5:]]
+    if cfg["policy_kind"] == "meanflow":
+        params = {
+            "fc_in": nn.init_linear(
+                keys[0],
+                state_dim + action_dim + 2 * TIME_EMBEDDING_SIZE + GAMMA_EMBEDDING_SIZE,
+                hidden_dim,
+            ),
+            "fc_mid": blocks,
+            "fc_out": nn.init_zero_linear(hidden_dim, action_dim),
+            # 時刻 t の特徴
+            "t1": nn.init_linear(keys[1], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
+            "t2": nn.init_linear(keys[2], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
+            # 区間の長さ t' - t の特徴
+            "i1": nn.init_linear(keys[3], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
+            "i2": nn.init_linear(keys[4], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
+        }
+        stats = {}
+    elif cfg["policy_kind"] == "tanh":
+        log_std = nn.init_linear(keys[1], hidden_dim, action_dim)
+        params = {
+            "fc_in": nn.init_linear(keys[0], state_dim + GAMMA_EMBEDDING_SIZE, hidden_dim),
+            "fc_mid": blocks,
+            # 平均は行動の範囲の中央から、広がりは 1 から始める
+            "fc_mean": nn.init_zero_linear(hidden_dim, action_dim),
+            "fc_log_std": {"w": log_std["w"], "b": jnp.zeros(action_dim)},
+        }
+        stats = {"log_temperature": jnp.asarray(math.log(cfg["init_temperature"]), jnp.float32)}
+    else:
+        assert False, cfg["policy_kind"]
+    return sparse_init(k_sparse, params, cfg["policy_sparsity"]), stats
+
+
 def policy_forward(
     p: dict, a: jax.Array, t: jax.Array, t_end: jax.Array, state: jax.Array, feature: jax.Array
 ) -> jax.Array:
-    """きれいな行動の予測 x (B, action_dim)。``t`` は行動 ``a`` の時刻 (B,)、``t_end`` は区間の終わりの
-    時刻 (B,)。区間 [t, t_end] の平均の速度は (x - a) / (1 - t)。"""
+    """MeanFlow の方策の、きれいな行動の予測 x (B, action_dim)。``t`` は行動 ``a`` の時刻 (B,)、``t_end`` は
+    区間の終わりの時刻 (B,)。区間 [t, t_end] の平均の速度は (x - a) / (1 - t)。"""
     t_emb = embed_time(p["t1"], p["t2"], t)
     interval_emb = embed_time(p["i1"], p["i2"], t_end - t)
     x = nn.linear(p["fc_in"], jnp.concatenate([a, t_emb, interval_emb, state, feature], 1))
@@ -94,8 +136,8 @@ def policy_forward(
 
 
 def denoise(p: dict, key: jax.Array, state: jax.Array, feature: jax.Array, cfg: dict) -> jax.Array:
-    """状態 (B, state_dim) と割引率の特徴の行ごとの行動 (B, action_dim)。ノイズから denoising_time まで、
-    区間ごとの平均の速度で進む。"""
+    """MeanFlow の方策の、状態 (B, state_dim) と割引率の特徴の行ごとの行動 (B, action_dim)。ノイズから
+    denoising_time まで、区間ごとの平均の速度で進む。"""
     x_t = jax.random.normal(key, (state.shape[0], cfg["action_dim"]))
     dt = cfg["denoising_time"] / cfg["denoising_steps"]
     time = 0.0
@@ -107,13 +149,51 @@ def denoise(p: dict, key: jax.Array, state: jax.Array, feature: jax.Array, cfg: 
     return jnp.clip(x_t, -1.0, 1.0)
 
 
+LOG_STD_MIN, LOG_STD_MAX = -20.0, 2.0
+LOG_TEMPERATURE_MIN, LOG_TEMPERATURE_MAX = -10.0, 2.0
+
+
+def tanh_distribution(p: dict, state: jax.Array, feature: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """tanh の方策のガウス分布の平均と対数標準偏差 (B, action_dim)。"""
+    x = nn.linear(p["fc_in"], jnp.concatenate([state, feature], -1))
+    for block in p["fc_mid"]:
+        x = nn.simba(block, x)
+    x = nn.layer_norm(x, 1e-5)
+    log_std = jnp.clip(nn.linear(p["fc_log_std"], x), LOG_STD_MIN, LOG_STD_MAX)
+    return nn.linear(p["fc_mean"], x), log_std
+
+
+def tanh_sample(p: dict, key: jax.Array, state: jax.Array, feature: jax.Array):
+    """再パラメータ化した 1 回のサンプル。行動、その対数密度 (B,)、ガウス分布の平均と対数標準偏差。
+    tanh の補正は、飽和しても下に抜けない 2 * (log 2 - u - softplus(-2u)) の形で書く。"""
+    mean, log_std = tanh_distribution(p, state, feature)
+    noise = jax.random.normal(key, mean.shape)
+    pre_tanh = mean + noise * jnp.exp(log_std)
+    log_prob = (
+        -0.5 * noise**2
+        - log_std
+        - 0.5 * math.log(2 * math.pi)
+        - 2.0 * (math.log(2.0) - pre_tanh - jax.nn.softplus(-2.0 * pre_tanh))
+    ).sum(-1)
+    return jnp.tanh(pre_tanh), log_prob, mean, log_std
+
+
+def sample_actions(p: dict, key: jax.Array, state: jax.Array, feature: jax.Array, cfg: dict):
+    """状態 (B, state_dim) と割引率の特徴の行ごとの方策の行動 (B, action_dim)。"""
+    if cfg["policy_kind"] == "meanflow":
+        return denoise(p, key, state, feature, cfg)
+    elif cfg["policy_kind"] == "tanh":
+        return tanh_sample(p, key, state, feature)[0]
+    else:
+        assert False, cfg["policy_kind"]
+
+
 def get_action(
     p: dict, key: jax.Array, state: jax.Array, features: jax.Array, cfg: dict
 ) -> jax.Array:
     """主の割引率の方策の行動 (B, action_dim)。"""
-    return denoise(
-        p, key, state, jnp.broadcast_to(features[-1:], (state.shape[0], features.shape[1])), cfg
-    )
+    feature = jnp.broadcast_to(features[-1:], (state.shape[0], features.shape[1]))
+    return sample_actions(p, key, state, feature, cfg)
 
 
 def gamma_actions(
@@ -121,30 +201,35 @@ def gamma_actions(
 ) -> jax.Array:
     """割引率ごとの方策の行動 (B, G, action_dim)。最後が主の割引率。"""
     B, G = state.shape[0], features.shape[0]
-    return denoise(p, key, *repeat_over_gammas(state, features), cfg).reshape(
+    return sample_actions(p, key, *repeat_over_gammas(state, features), cfg).reshape(
         B, G, cfg["action_dim"]
     )
 
 
-def actor_loss(
-    policy: dict, value: dict, key: jax.Array, state: jax.Array, features: jax.Array, cfg: dict
+def meanflow_actor_loss(
+    policy: dict,
+    value: dict,
+    value_stats: dict,
+    key: jax.Array,
+    state: jax.Array,
+    features: jax.Array,
+    cfg: dict,
 ):
     """価値を最大にする方策の損失と、DACER2 の速度 v を瞬間の速度にした MeanFlow の恒等式
-    u = v + (t' - t) * du/dt（du/dt は t' を固定して流れに沿った微分）への回帰。価値ヘッドのパラメータには
-    勾配を流さない。"""
-    if cfg["policy_detach_state"]:
-        state = sg(state)
+    u = v + (t' - t) * du/dt（du/dt は t' を固定して流れに沿った微分）への回帰。"""
     k_action, k_time, k_noise, k_end = jax.random.split(key, 4)
     action = gamma_actions(policy, k_action, state, features, cfg)
     B, G, A = action.shape
-    policy_q = gamma_values(sg(value), state, action, cfg)
+    policy_q, value_stats = gamma_values(sg(value), value_stats, state, action, cfg)
     loss_q = -policy_q.mean()
 
     eps = 1e-4
     t = jax.random.uniform(k_time, (B * G, 1)) * (1 - eps) + eps
     w_t = jnp.exp(0.4 * t - 1.8)
     actions = sg(action)
-    q_grad = jax.grad(lambda a: gamma_values(value, sg(state), a, cfg).sum())(actions)
+    q_grad, value_stats = jax.grad(
+        lambda a: _sum_first(gamma_values(value, value_stats, sg(state), a, cfg)), has_aux=True
+    )(actions)
     q_grad = sg(q_grad).reshape(B * G, A)
     flat = actions.reshape(B * G, A)
     noise = jnp.clip(jax.random.normal(k_noise, flat.shape), -3.0, 3.0)
@@ -168,80 +253,354 @@ def actor_loss(
     pred = policy_forward(policy, a_t, t[:, 0], t_end[:, 0], state_rep, feature_rep)
     mean_flow_loss = jnp.mean((pred - target) ** 2)
     info = {"actor_loss": loss_q, "mean_flow_loss": mean_flow_loss, "policy_q": policy_q.mean()}
-    return loss_q + cfg["mean_flow_loss_weight"] * mean_flow_loss, info
+    return loss_q + cfg["mean_flow_loss_weight"] * mean_flow_loss, info, value_stats
+
+
+def _sum_first(pair):
+    values, aux = pair
+    return values.sum(), aux
+
+
+def tanh_actor_loss(
+    policy: dict,
+    value: dict,
+    policy_stats: dict,
+    value_stats: dict,
+    key: jax.Array,
+    state: jax.Array,
+    features: jax.Array,
+    cfg: dict,
+):
+    """SAC の actor の損失と、温度の 1 ステップ。温度は損失の勾配ではなく、
+    -log_temperature * (log_prob + target_entropy) の勾配降下で先に進める。"""
+    B, G, A = state.shape[0], features.shape[0], cfg["action_dim"]
+    action, log_prob, mean, log_std = tanh_sample(policy, key, *repeat_over_gammas(state, features))
+    target_entropy = -cfg["target_entropy_scale"] * A
+    log_temperature = jnp.clip(
+        policy_stats["log_temperature"]
+        + cfg["temperature_lr"] * (sg(log_prob).mean() + target_entropy),
+        LOG_TEMPERATURE_MIN,
+        LOG_TEMPERATURE_MAX,
+    )
+    temperature = jnp.exp(log_temperature)
+    policy_q, value_stats = gamma_values(
+        sg(value), value_stats, state, action.reshape(B, G, A), cfg
+    )
+    policy_q = policy_q.reshape(-1)
+    loss = (temperature * log_prob - policy_q).mean()
+    squashed_mean, std = jnp.tanh(sg(mean)), jnp.exp(sg(log_std))
+    info = {
+        "actor_loss": loss,
+        "policy_q": policy_q.mean(),
+        "entropy": -log_prob.mean(),
+        "temperature": temperature,
+        **{f"policy_mean_{i}": squashed_mean[:, i].mean() for i in range(A)},
+        **{f"policy_std_{i}": std[:, i].mean() for i in range(A)},
+        "policy_saturation": (jnp.abs(squashed_mean) > 0.95).astype(jnp.float32).mean(),
+    }
+    return loss, info, {"log_temperature": log_temperature}, value_stats
+
+
+def actor_loss(
+    policy: dict,
+    value: dict,
+    policy_stats: dict,
+    value_stats: dict,
+    key: jax.Array,
+    state: jax.Array,
+    features: jax.Array,
+    cfg: dict,
+):
+    """方策の損失、記録、進めた方策の状態と価値ヘッドの状態。価値ヘッドのパラメータには勾配を流さない。"""
+    if cfg["policy_detach_state"]:
+        state = sg(state)
+    if cfg["policy_kind"] == "meanflow":
+        loss, info, value_stats = meanflow_actor_loss(
+            policy, value, value_stats, key, state, features, cfg
+        )
+        return loss, info, policy_stats, value_stats
+    elif cfg["policy_kind"] == "tanh":
+        return tanh_actor_loss(policy, value, policy_stats, value_stats, key, state, features, cfg)
+    else:
+        assert False, cfg["policy_kind"]
 
 
 # ---------------------------------------------------------------- 行動価値
 
+# 分布の critic のビンが覆う値の範囲の半幅（value_head.py の DISTRIBUTIONAL_VALUE_RANGE）
+DISTRIBUTIONAL_VALUE_RANGE = 10.0
+# HL-Gauss のガウスの標準偏差の、ビンの幅に対する比（hl_gauss_pytorch の既定）
+HL_GAUSS_SIGMA_TO_BIN_RATIO = 2.0
+RSNORM_EPS = 1e-5
 
-def init_value(key: jax.Array, state_dim: int, action_dim: int, cfg: dict) -> dict:
-    token_dim = cfg["token_dim"]
-    tokens_num = state_dim // token_dim + action_dim
+
+def normalize(x: jax.Array) -> jax.Array:
+    """``F.normalize``: 最後の軸の ℓ2 ノルムを 1 にする。"""
+    return x / jnp.maximum(jnp.linalg.norm(x, axis=-1, keepdims=True), 1e-12)
+
+
+def init_normed_linear(key: jax.Array, in_features: int, out_features: int) -> jax.Array:
+    """``NormedLinear``: 直交の初期化をして、出力のユニットごとにノルムを 1 にした重み (out, in)。"""
+    w = jax.nn.initializers.orthogonal()(key, (out_features, in_features), jnp.float32)
+    return normalize(w)
+
+
+def normed_linear(w: jax.Array, x: jax.Array) -> jax.Array:
+    return x @ normalize(w).T
+
+
+def init_value(key: jax.Array, state_dim: int, action_dim: int, cfg: dict) -> tuple[dict, dict]:
+    """価値ヘッドのパラメータと、学習中に変わる状態（割引率ごとの値の範囲と、入力の正規化の統計）。"""
     num_gammas = len(gamma_list(cfg["gamma"], cfg["multi_gammas"]))
-    keys = jax.random.split(key, 1 + cfg["value_block_num"] + cfg["value_mixer_layers"])
-    blocks = keys[1 : 1 + cfg["value_block_num"]]
-    mixers = keys[1 + cfg["value_block_num"] :]
-    return {
-        "fc_in": nn.init_xavier_linear(
-            keys[0], tokens_num * token_dim + action_dim, cfg["value_hidden_dim"]
-        ),
-        "fc_mid": [
-            nn.init_simba(k, cfg["value_hidden_dim"], nn.init_xavier_linear) for k in blocks
-        ],
-        "fc_out": nn.init_zero_linear(cfg["value_hidden_dim"], num_gammas),
-        "token_position": jnp.zeros((tokens_num, token_dim)),
-        "token_mixer": [
-            nn.init_spatial_block(k, token_dim, cfg["value_mixer_layer_scale_init"]) for k in mixers
-        ],
-    }
+    num_bins = cfg["num_bins"]
+    hidden_dim, block_num = cfg["value_hidden_dim"], cfg["value_block_num"]
+    out_dim = num_gammas * num_bins
+    k_sparse, key = jax.random.split(key)
+    # 分布の critic は、初めから収益の上限を覆う幅にして、範囲が学習の途中で広がらないようにする
+    stats = {"ranges": jnp.full(num_gammas, DISTRIBUTIONAL_VALUE_RANGE if num_bins > 1 else 1.0)}
+    if cfg["value_kind"] == "token":
+        token_dim = cfg["token_dim"]
+        tokens_num = state_dim // token_dim + action_dim
+        keys = jax.random.split(key, 1 + block_num + cfg["value_mixer_layers"])
+        mlp = {
+            "fc_in": nn.init_xavier_linear(
+                keys[0], tokens_num * token_dim + action_dim, hidden_dim
+            ),
+            "fc_mid": [
+                nn.init_simba(k, hidden_dim, nn.init_xavier_linear) for k in keys[1 : 1 + block_num]
+            ],
+            "fc_out": nn.init_zero_linear(hidden_dim, out_dim),
+        }
+        # SparseInit は MLP にだけ掛かる（混ぜる層はその後に作られる）
+        params = {
+            **sparse_init(k_sparse, mlp, cfg["value_sparsity"]),
+            "token_position": jnp.zeros((tokens_num, token_dim)),
+            "token_mixer": [
+                nn.init_spatial_block(k, token_dim, cfg["value_mixer_layer_scale_init"])
+                for k in keys[1 + block_num :]
+            ],
+        }
+    elif cfg["value_kind"] == "mlp":
+        keys = jax.random.split(key, 1 + block_num)
+        params = sparse_init(
+            k_sparse,
+            {
+                "fc_in": nn.init_xavier_linear(keys[0], state_dim + action_dim, hidden_dim),
+                "fc_mid": [nn.init_simba(k, hidden_dim, nn.init_xavier_linear) for k in keys[1:]],
+                "fc_out": nn.init_zero_linear(hidden_dim, out_dim),
+            },
+            cfg["value_sparsity"],
+        )
+    elif cfg["value_kind"] == "hyperspherical":
+        in_dim = state_dim + action_dim
+        keys = jax.random.split(key, 3 + 2 * block_num)
+        # scaler は学習の刻み（scale）で持ち、順伝播で init / scale を掛ける（SimbaV2 の Scaler）
+        scaler = math.sqrt(2.0 / hidden_dim)
+        params = {
+            "embed_w": init_normed_linear(keys[0], in_dim + 1, hidden_dim),
+            "embed_scaler": jnp.full(hidden_dim, scaler),
+            "blocks": [
+                {
+                    "w1": init_normed_linear(keys[3 + 2 * i], hidden_dim, 4 * hidden_dim),
+                    "scaler": jnp.full(4 * hidden_dim, scaler / 2.0),
+                    "w2": init_normed_linear(keys[4 + 2 * i], 4 * hidden_dim, hidden_dim),
+                    "alpha": jnp.full(hidden_dim, 1.0 / math.sqrt(hidden_dim)),
+                }
+                for i in range(block_num)
+            ],
+            "value_w1": init_normed_linear(keys[1], hidden_dim, hidden_dim),
+            "value_scaler": jnp.ones(hidden_dim),
+            "value_w2": init_normed_linear(keys[2], hidden_dim, out_dim),
+            "value_bias": jnp.zeros(out_dim),
+        }
+        stats["rsnorm"] = {
+            "count": jnp.zeros(()),
+            "mean": jnp.zeros(in_dim),
+            "var": jnp.ones(in_dim),
+        }
+    else:
+        assert False, cfg["value_kind"]
+    return params, stats
 
 
-def value_forward(p: dict, x: jax.Array, a: jax.Array, cfg: dict) -> jax.Array:
-    """割引率ごとの行動価値 (B, num_gammas)。"""
-    B = x.shape[0]
-    token_dim = cfg["token_dim"]
-    state_tokens = nn.layer_norm(x, 1e-5).reshape(B, -1, token_dim)
-    tokens = (
-        jnp.concatenate([state_tokens, nn.fourier_embeds(token_dim, a)], 1) + p["token_position"]
+def rsnorm_update(rs: dict, x: jax.Array) -> dict:
+    """``RSNorm._update``: 入力 (B, dim) で、次元ごとの平均と分散の通算の統計を進める。"""
+    batch_count = x.shape[0]
+    batch_mean = x.mean(0)
+    batch_var = x.var(0)
+    new_count = rs["count"] + batch_count
+    delta = batch_mean - rs["mean"]
+    mean = rs["mean"] + delta * (batch_count / new_count)
+    m2 = (
+        rs["var"] * rs["count"]
+        + batch_var * batch_count
+        + delta**2 * (rs["count"] * batch_count / new_count)
     )
-    for block in p["token_mixer"]:
-        tokens = nn.spatial_block(block, tokens, cfg["value_mixer_heads"])
-    h = nn.linear(p["fc_in"], jnp.concatenate([tokens.reshape(B, -1), a], 1))
-    for block in p["fc_mid"]:
-        h = nn.simba(block, h)
-    return nn.linear(p["fc_out"], h)
+    return {"count": new_count, "mean": mean, "var": m2 / new_count}
 
 
-def gamma_values(p: dict, x: jax.Array, actions: jax.Array, cfg: dict) -> jax.Array:
-    """割引率ごとの方策の行動 (B, G, action_dim) を、それぞれの割引率の価値で評価した値 (B, G)。"""
+def value_logits(
+    p: dict, stats: dict, x: jax.Array, a: jax.Array, cfg: dict
+) -> tuple[jax.Array, dict]:
+    """割引率ごとの行動価値の出力 (B, num_gammas, num_bins) と、進めた価値ヘッドの状態。
+
+    hyperspherical は入力の正規化の統計を持ち、``cfg["training"]`` なら読むたびにその入力で統計を進めて
+    から正規化する。ほかは状態を変えない。"""
+    B = x.shape[0]
+    if cfg["value_kind"] == "token":
+        token_dim = cfg["token_dim"]
+        state_tokens = nn.layer_norm(x, 1e-5).reshape(B, -1, token_dim)
+        tokens = (
+            jnp.concatenate([state_tokens, nn.fourier_embeds(token_dim, a)], 1)
+            + p["token_position"]
+        )
+        for block in p["token_mixer"]:
+            tokens = nn.spatial_block(block, tokens, cfg["value_mixer_heads"])
+        h = nn.linear(p["fc_in"], jnp.concatenate([tokens.reshape(B, -1), a], 1))
+        for block in p["fc_mid"]:
+            h = nn.simba(block, h)
+        flat = nn.linear(p["fc_out"], h)
+    elif cfg["value_kind"] == "mlp":
+        h = nn.linear(p["fc_in"], jnp.concatenate([x, a], 1))
+        for block in p["fc_mid"]:
+            h = nn.simba(block, h)
+        flat = nn.linear(p["fc_out"], nn.layer_norm(h, 1e-5))
+    elif cfg["value_kind"] == "hyperspherical":
+        h = jnp.concatenate([x, a], 1)
+        rs = stats["rsnorm"]
+        if cfg["training"]:
+            rs = rsnorm_update(rs, sg(h))
+            stats = {**stats, "rsnorm": rs}
+        h = (h - rs["mean"]) / jnp.sqrt(rs["var"] + RSNORM_EPS)
+        # 定数の座標を足してからノルムを 1 にして、元の大きさを残す（SimbaV2 の式 9）
+        h = normalize(jnp.concatenate([h, jnp.full((B, 1), 3.0)], -1))
+        h = normalize(p["embed_scaler"] * normed_linear(p["embed_w"], h))
+        alpha_forward = math.sqrt(cfg["value_hidden_dim"]) / (cfg["value_block_num"] + 1)
+        for block in p["blocks"]:
+            y = jax.nn.relu(block["scaler"] * normed_linear(block["w1"], h)) + 1e-8
+            y = normalize(normed_linear(block["w2"], y))
+            h = normalize(h + block["alpha"] * alpha_forward * (y - h))
+        v = p["value_scaler"] * normed_linear(p["value_w1"], h)
+        flat = normed_linear(p["value_w2"], v) + p["value_bias"]
+    else:
+        assert False, cfg["value_kind"]
+    return flat.reshape(B, -1, cfg["num_bins"]), stats
+
+
+def hl_gauss_support(num_bins: int) -> tuple[jax.Array, jax.Array, float]:
+    """HL-Gauss の [-1, 1] の台（ビンの境界 num_bins + 1 個）、ビンの中心、ガウスの標準偏差。"""
+    support = jnp.linspace(-1.0, 1.0, num_bins + 1)
+    centers = (support[:-1] + support[1:]) / 2
+    sigma = HL_GAUSS_SIGMA_TO_BIN_RATIO * 2.0 / num_bins
+    return support, centers, sigma
+
+
+def hl_gauss_probs(target: jax.Array, num_bins: int) -> jax.Array:
+    """[-1, 1] に正規化した目標 (...,) を、それを中心とするガウスがビンごとに持つ確率 (..., num_bins) にする。"""
+    support, _, sigma = hl_gauss_support(num_bins)
+    target = jnp.clip(target, -1.0, 1.0)
+    cdf = jax.scipy.special.erf((support - target[..., None]) / (math.sqrt(2.0) * sigma))
+    z = cdf[..., -1] - cdf[..., 0]
+    return (cdf[..., 1:] - cdf[..., :-1]) / jnp.maximum(z, 1e-10)[..., None]
+
+
+def to_values(logits: jax.Array, ranges: jax.Array, cfg: dict) -> jax.Array:
+    """出力 (B, num_gammas, num_bins) から、割引率ごとの値 (B, num_gammas)。"""
+    if cfg["num_bins"] > 1:
+        _, centers, _ = hl_gauss_support(cfg["num_bins"])
+        normalized = (jax.nn.softmax(logits, -1) * centers).sum(-1)
+    else:
+        normalized = logits[..., 0]
+    return normalized * ranges
+
+
+def value_forward(
+    p: dict, stats: dict, x: jax.Array, a: jax.Array, cfg: dict
+) -> tuple[jax.Array, dict]:
+    """割引率ごとの行動価値 (B, num_gammas) と、進めた価値ヘッドの状態。"""
+    logits, stats = value_logits(p, stats, x, a, cfg)
+    return to_values(logits, stats["ranges"], cfg), stats
+
+
+def gamma_values(
+    p: dict, stats: dict, x: jax.Array, actions: jax.Array, cfg: dict
+) -> tuple[jax.Array, dict]:
+    """割引率ごとの方策の行動 (B, G, action_dim) を、それぞれの割引率の価値で評価した値 (B, G) と、進めた
+    価値ヘッドの状態。"""
     B, G = actions.shape[:2]
-    values = value_forward(p, jnp.repeat(x, G, axis=0), actions.reshape(B * G, -1), cfg)
-    return jnp.diagonal(values.reshape(B, G, G), axis1=1, axis2=2)
+    values, stats = value_forward(
+        p, stats, jnp.repeat(x, G, axis=0), actions.reshape(B * G, -1), cfg
+    )
+    return jnp.diagonal(values.reshape(B, G, G), axis1=1, axis2=2), stats
 
 
 def critic_loss(
-    p: dict, state: jax.Array, action: jax.Array, target: jax.Array, weights: jax.Array, cfg: dict
+    p: dict,
+    stats: dict,
+    state: jax.Array,
+    action: jax.Array,
+    target: jax.Array,
+    weights: jax.Array,
+    cfg: dict,
 ):
-    """重要度の重みを掛けた二乗の TD 誤差と、優先度に使う TD 誤差 (B,)。"""
+    """重要度の重みを掛けた TD の損失、記録、優先度に使う TD 誤差 (B,)、進めた価値ヘッドの状態。
+
+    ``num_bins`` が 1 なら二乗誤差。2 以上なら、割引率ごとの範囲で正規化した目標への HL-Gauss の交差
+    エントロピーで、範囲は目標がはみ出した分だけ先に広げる。"""
     if cfg["value_detach_state"]:
         state = sg(state)
-    values = value_forward(p, state, action, cfg)
-    current = values.mean(1)
-    loss = jnp.mean(weights * jnp.mean((values - target) ** 2, 1))
+    logits, stats = value_logits(p, stats, state, action, cfg)
+    if cfg["num_bins"] > 1:
+        ranges = jnp.maximum(stats["ranges"], jnp.abs(target).max(0))
+        stats = {**stats, "ranges": ranges}
+        target_probs = hl_gauss_probs(target / ranges, cfg["num_bins"])
+        per_gamma = -(target_probs * jax.nn.log_softmax(logits, -1)).sum(-1)
+    else:
+        ranges = stats["ranges"]
+        per_gamma = (to_values(logits, ranges, cfg) - target) ** 2
+    current = to_values(logits, ranges, cfg).mean(1)
+    loss = jnp.mean(weights * per_gamma.mean(1))
     delta = target.mean(1) - current
     info = {
         "delta": delta.mean(),
         "critic_loss": loss,
         "curr_critic_value": current.mean(),
         "target_value": target.mean(),
-        "value_range": jnp.float32(1.0),
+        "value_range": ranges[-1],
         "td_error_abs": jnp.abs(delta).mean(),
         "is_weight_mean": weights.mean(),
     }
-    return loss, info, sg(delta)
+    return loss, info, sg(delta), stats
 
 
-# ---------------------------------------------------------------- MeanFlow の予測
+def value_report(logits: np.ndarray, ranges: np.ndarray, cfg: dict) -> dict[str, float]:
+    """1 サンプルの出力 (num_gammas, num_bins) の記録。割引率で平均した値を ``value`` に、割引率が複数なら
+    それぞれの値を、分布の critic なら割引率ごとの予測の分布の分散と範囲を足す。"""
+    gammas = gamma_list(cfg["gamma"], cfg["multi_gammas"])
+    multi = len(gammas) > 1
+    num_bins = cfg["num_bins"]
+    if num_bins > 1:
+        support = np.linspace(-1.0, 1.0, num_bins + 1, dtype=np.float32)
+        centers = (support[:-1] + support[1:]) / 2
+        shifted = logits - logits.max(-1, keepdims=True)
+        probs = np.exp(shifted) / np.exp(shifted).sum(-1, keepdims=True)
+        mean = (probs * centers).sum(-1, keepdims=True)
+        per_gamma = mean[:, 0] * ranges
+        variance = (probs * (centers - mean) ** 2).sum(-1) * ranges**2
+    else:
+        per_gamma = logits[:, 0] * ranges
+    report = {"value": float(per_gamma.mean())}
+    if multi:
+        report.update({f"value_g{g:.4f}": float(v) for g, v in zip(gammas, per_gamma, strict=True)})
+    if num_bins > 1:
+        for i, g in enumerate(gammas):
+            suffix = f"_g{g:.4f}" if multi else ""
+            report[f"value_variance{suffix}"] = float(variance[i])
+            report[f"value_range{suffix}"] = float(ranges[i])
+    return report
+
+
+# ---------------------------------------------------------------- 次の状態の生成（MeanFlow）
 
 
 MEANFLOW_EMA_RATE = 0.01
@@ -396,3 +755,154 @@ def meanflow_loss(
         "error_var": error_var,
     }
     return loss, info, sg(intrinsic), new_stats
+
+
+# ---------------------------------------------------------------- 状態の割引和の予測（TD-JEPA）
+
+# 目標の予測器が予測器を指数移動平均で追う刻みと、内発報酬を標準化する誤差の統計の刻み
+LATENT_TD_TARGET_EMA_RATE = 0.001
+LATENT_TD_INTRINSIC_EMA_RATE = 0.01
+
+
+def init_mlp(key: jax.Array, in_dim: int, hidden_dim: int, block_num: int, out_dim: int) -> dict:
+    """prediction_head.py の ``_MLP``。"""
+    keys = jax.random.split(key, block_num + 2)
+    return {
+        "fc_in": nn.init_linear(keys[0], in_dim, hidden_dim),
+        "fc_mid": [nn.init_simba(k, hidden_dim, nn.init_linear) for k in keys[2:]],
+        "fc_out": nn.init_linear(keys[1], hidden_dim, out_dim),
+    }
+
+
+def mlp(p: dict, x: jax.Array) -> jax.Array:
+    x = nn.linear(p["fc_in"], x)
+    for block in p["fc_mid"]:
+        x = nn.simba(block, x)
+    return nn.linear(p["fc_out"], nn.layer_norm(x, 1e-5))
+
+
+def init_latent_td(key: jax.Array, state_dim: int, action_dim: int, cfg: dict) -> tuple[dict, dict]:
+    """パラメータと、勾配では学習しない状態（目標の予測器と、誤差の指数移動平均の統計）。"""
+    k_predictor, k_inverse = jax.random.split(key)
+    hidden_dim, block_num = cfg["pred_hidden_dim"], cfg["pred_block_num"]
+    predictor = init_mlp(
+        k_predictor,
+        state_dim + action_dim,
+        hidden_dim,
+        block_num,
+        len(cfg["pred_gammas"]) * state_dim,
+    )
+    params = {
+        "predictor": predictor,
+        "inverse_dynamics": init_mlp(k_inverse, 2 * state_dim, hidden_dim, block_num, action_dim),
+    }
+    stats = {
+        # 予測器と同じ値から始める。配列は別に持つ（学習の関数がパラメータと状態をその場で書き換えるため）
+        "target_predictor": jax.tree.map(jnp.copy, predictor),
+        "error_mean": jnp.zeros(()),
+        "error_var": jnp.ones(()),
+    }
+    return params, stats
+
+
+def latent_td_loss(
+    p: dict,
+    stats: dict,
+    state: jax.Array,
+    action: jax.Array,
+    next_state: jax.Array,
+    next_action: jax.Array,
+    cfg: dict,
+):
+    """割引率ごとの将来の状態の割引和を TD で回帰する損失と逆運動モデルの損失、記録、遷移ごとの内発報酬
+    (B,)、進めた状態。エピソードの終わりでもブートストラップする。"""
+    if cfg["detach_predictor"]:
+        state = sg(state)
+    B, state_dim = state.shape
+    pred_gammas = cfg["pred_gammas"]
+    num_gammas = len(pred_gammas)
+    gammas = jnp.asarray(pred_gammas, dtype=jnp.float32)[None, :, None]
+    target_predictor = jax.tree.map(
+        lambda target, online: lerp(target, online, LATENT_TD_TARGET_EMA_RATE),
+        stats["target_predictor"],
+        sg(p["predictor"]),
+    )
+    boot = mlp(target_predictor, jnp.concatenate([next_state, next_action], -1))
+    boot = boot.reshape(B, num_gammas, state_dim)
+    target = sg((1.0 - gammas) * next_state[:, None] + gammas * boot)
+    pred = mlp(p["predictor"], jnp.concatenate([state, action], -1))
+    pred = pred.reshape(B, num_gammas, state_dim)
+    error_per_gamma = jnp.mean((pred - target) ** 2, -1)
+    # 遷移ごとの誤差は割引率で平均したもの
+    error = error_per_gamma.mean(-1)
+    td_loss = error.mean()
+    detached_error = sg(error)
+    intrinsic = (
+        cfg["intrinsic_reward_weight"]
+        * (detached_error - stats["error_mean"])
+        / jnp.sqrt(stats["error_var"] + 1e-8)
+    )
+    error_mean = lerp(stats["error_mean"], detached_error.mean(), LATENT_TD_INTRINSIC_EMA_RATE)
+    error_var = lerp(
+        stats["error_var"],
+        jnp.mean((detached_error - error_mean) ** 2),
+        LATENT_TD_INTRINSIC_EMA_RATE,
+    )
+    # 今の状態をそのまま予測にしたときの損失（td_loss の物差し）
+    copy_loss = jnp.mean((sg(state)[:, None] - target) ** 2)
+    # 行動は [-1, 1] なので tanh で範囲を合わせる
+    idm_pred = jnp.tanh(mlp(p["inverse_dynamics"], jnp.concatenate([state, next_state], -1)))
+    idm_loss = jnp.mean((idm_pred - action) ** 2)
+    loss = cfg["td_loss_weight"] * td_loss + cfg["idm_loss_weight"] * idm_loss
+    info = {
+        "seq_loss": loss,
+        "seq_td_loss": td_loss,
+        "seq_idm_loss": idm_loss,
+        "seq_td_copy_loss": copy_loss,
+        **{
+            f"seq_td_loss_g{gamma:g}": error_per_gamma[:, i].mean()
+            for i, gamma in enumerate(pred_gammas)
+        },
+        "intrinsic_reward": intrinsic.mean(),
+    }
+    if B > 1:
+        info.update(collapse_info(state, target.reshape(B, -1)))
+    new_stats = {
+        "target_predictor": target_predictor,
+        "error_mean": error_mean,
+        "error_var": error_var,
+    }
+    return loss, info, intrinsic, new_stats
+
+
+# ---------------------------------------------------------------- 予測ヘッドの切り替え
+
+
+def init_prediction(
+    key: jax.Array, state_dim: int, action_dim: int, cfg: dict
+) -> tuple[dict, dict]:
+    if cfg["prediction_kind"] == "meanflow":
+        return init_meanflow(key, state_dim, action_dim, cfg)
+    elif cfg["prediction_kind"] == "latent_td":
+        return init_latent_td(key, state_dim, action_dim, cfg)
+    else:
+        assert False, cfg["prediction_kind"]
+
+
+def prediction_loss(
+    p: dict,
+    stats: dict,
+    key: jax.Array,
+    state: jax.Array,
+    action: jax.Array,
+    next_state: jax.Array,
+    next_action: jax.Array,
+    cfg: dict,
+):
+    """予測ヘッドの損失、記録、遷移ごとの内発報酬 (B,)、進めた状態。"""
+    if cfg["prediction_kind"] == "meanflow":
+        return meanflow_loss(p, stats, key, state, action, next_state, cfg)
+    elif cfg["prediction_kind"] == "latent_td":
+        return latent_td_loss(p, stats, state, action, next_state, next_action, cfg)
+    else:
+        assert False, cfg["prediction_kind"]

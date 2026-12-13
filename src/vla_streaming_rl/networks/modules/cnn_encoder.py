@@ -8,7 +8,7 @@ from torch import nn
 
 from vla_streaming_rl.networks.modules.reward_embed import embed_reward
 from vla_streaming_rl.networks.modules.self_attention import get_fourier_embeds_from_coordinates
-from vla_streaming_rl.networks.modules.vlm_encoder import STATE_SCALAR_INDICES
+from vla_streaming_rl.scalar_obs import STATE_SCALAR_INDICES
 
 
 class ChannelAttention(nn.Module):

@@ -15,7 +15,7 @@ from vla_streaming_rl.networks.modules.self_attention import (
     SpatialTransformerBlock,
     get_fourier_embeds_from_coordinates,
 )
-from vla_streaming_rl.networks.modules.vlm_encoder import STATE_SCALAR_INDICES
+from vla_streaming_rl.scalar_obs import STATE_SCALAR_INDICES
 
 # SigLIP2 の事前学習の画像の正規化（[-1, 1] にする）
 SIGLIP_MEAN = (0.5, 0.5, 0.5)

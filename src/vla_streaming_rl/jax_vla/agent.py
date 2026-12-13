@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: MIT
-"""``VLAAgent`` の JAX 版。ティックの流れ（観測を読んでバッファに積み、学習を始めていれば 1 回更新し、
-最新の窓から行動を選ぶ）と最適化（actor・critic・LoRA の 3 つの AdamW、ヘッドの勾配はまとめてクリップし、
-LoRA は別にクリップする）は PyTorch 版と同じ。
+"""VLA のエージェント。凍結した VLM が観測を読み、ヘッドがリプレイバッファから off-policy で学ぶ。
+
+毎ティック、観測を読んでバッファに積み、``learning_starts`` を過ぎていればバッファから引いたバッチで 1 回
+更新してから、最新の窓から行動を選ぶ。``learning_starts`` までは一様乱数の行動を返す。最適化は actor・
+critic（価値ヘッド）・LoRA の 3 つの AdamW で、勾配は方策ヘッド、それ以外のヘッドとエンコーダ、LoRA の
+3 組に分けてクリップする。
+
+``streaming_update`` なら、エンコーダは LoRA 付きの GDN の層を持ち、その再帰の状態をティックをまたいで
+持ち越す。毎ティック、最新の窓をリプレイのバッチに 1 サンプル足し、その勾配が LoRA まで届く。
 """
 
 from typing import Any
@@ -191,7 +197,7 @@ class JaxVLAAgent:
         info, td_error = jax.device_get((info, td_error))
         metrics.update({k: float(v) for k, v in info.items()})
         if self.streaming_update and streaming is None:
-            # PyTorch 版と同じく、LoRA の勾配がないティックのノルムは 0
+            # LoRA の勾配がないティックのノルムは 0
             metrics["losses/lora_grad_norm"] = 0.0
         self.rb.update_priorities(data["start_indices"], td_error)
         return metrics

@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: MIT
-"""凍結した Qwen3.5 に観測を読ませる、``VLMEncoder.represent`` の JAX 版。
+"""凍結した Qwen3.5 に観測を読ませるエンコーダ。
 
-流れの作り方（指示の文を sink として残し、直近 ``stream_window_steps`` ステップの KV を残す、GDN の層の
-状態はエピソードの間ずっと持ち越す）は ``VLMEncoder`` と同じ。KV の持ち方と詰め物は qwen.py の説明を参照。
+VLM は指示の文と、ステップごとの前の行動・報酬・スカラーの観測（global_step を除く）の文と画像を、1 本の
+user ターンの流れとして読む。指示の文は sink として残し、full attention の層の KV は直近
+``stream_window_steps`` ステップの分だけ残す。GDN の層の状態はエピソードの間ずっと持ち越す。KV の持ち方と
+詰め物は qwen.py の説明を参照。
 """
 
 from collections import deque
+from itertools import cycle
 
 import jax
 import jax.numpy as jnp
@@ -13,11 +16,27 @@ import numpy as np
 from transformers import AutoTokenizer
 
 from vla_streaming_rl.jax_vla import qwen
-from vla_streaming_rl.networks.modules.vlm_encoder import (
-    IM_START,
-    IMAGE_PLACEHOLDER,
-    step_text_items,
-)
+from vla_streaming_rl.scalar_obs import SCALAR_OBS_NAMES, STATE_SCALAR_INDICES
+
+# VLM のチャットテンプレートの書式
+IM_START = "<|im_start|>"
+IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
+
+
+def step_text_items(
+    scalar_obs: np.ndarray, prev_action: np.ndarray, reward: float
+) -> list[tuple[str, str]]:
+    """ステップの文の項目ごとの (名前, 書いた文字列)。文はこれを ", " でつないだもの。"""
+    return [
+        (
+            "previous_action",
+            "previous_action: [" + ", ".join(f"{value:.2f}" for value in prev_action) + "]",
+        ),
+        ("reward", f"reward: {reward:.4f}"),
+    ] + [
+        (SCALAR_OBS_NAMES[index], f"{SCALAR_OBS_NAMES[index]}: {scalar_obs[index]:.2f}")
+        for index in STATE_SCALAR_INDICES
+    ]
 
 
 def pad_length(length: int) -> int:
@@ -31,6 +50,11 @@ class StreamEncoder:
     ``lora_start`` が None でなければ（LoRA 付きの GDN の層を使うとき）、凍結した層は
     ``lora_start`` の手前までで、その層の入力（このステップの全トークン）を返す。そうでなければ
     hidden_states の ``[image_layer_start, image_layer_stop)`` での画像のトークンの活性の平均を返す。
+
+    ``fresh_window_steps`` が 1 以上なら流れを積まず、毎ステップ、指示の文と直近 ``fresh_window_steps``
+    ステップ分の文と画像を、空の状態から 1 回の順伝播で読み直す。GDN の層の再帰状態も持ち越さないので、
+    VLM が見る履歴はこのステップ数で打ち切られる（``stream_window_steps`` は使わない）。
+    ``load_in_4bit`` なら、線形写像の重みを 4 ビットに量子化して戻した値で読む。
     """
 
     def __init__(
@@ -41,8 +65,10 @@ class StreamEncoder:
         image_layer_stop: int,
         lora_start: int | None,
         stream_window_steps: int,
+        fresh_window_steps: int,
         max_step_tokens: int,
         max_prompt_tokens: int,
+        load_in_4bit: bool,
     ) -> None:
         config = qwen.load_config(model_id)
         self.text_config = config["text_config"]
@@ -57,11 +83,17 @@ class StreamEncoder:
         self.lora_start = lora_start
         # 読む凍結した層の数。重みは LoRA 付きの層の元の重みにも使うので、ヘッドが読む層の手前まで読み込む
         self.num_layers = lora_start if lora_start is not None else image_layer_stop - 1
-        self.weights = qwen.load_weights(model_id, image_layer_stop - 1)
+        self.weights = qwen.load_weights(model_id, image_layer_stop - 1, load_in_4bit)
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
         self.image_pad_id = self.tokenizer.convert_tokens_to_ids("<|image_pad|>")
         assert stream_window_steps >= 0, stream_window_steps
         self.stream_window_steps = stream_window_steps
+        assert fresh_window_steps >= 0, fresh_window_steps
+        # 毎ステップ読み直すと再帰の状態を持ち越さないので、RTRL の LoRA とは併用しない
+        assert not (lora_start is not None and fresh_window_steps > 0)
+        self.fresh_window_steps = fresh_window_steps
+        # 読み直す直近のステップごとの (文, 画像のトークン)。画像のトークンは画像だけで決まるので使い回す
+        self.fresh_steps: deque[tuple[str, jax.Array]] = deque(maxlen=max(fresh_window_steps, 1))
         self.max_step_tokens = max_step_tokens
         self.max_prompt_tokens = max_prompt_tokens
 
@@ -88,8 +120,12 @@ class StreamEncoder:
         self.hidden_size = self.text_config["hidden_size"]
         self.vision_tables = qwen.vision_tables(self.grid_hw, self.vision_config)
 
-        # KV のスロット: 指示の文の領域と、直近 stream_window_steps + 1 ステップ分のトークンのリング
-        self.ring_capacity = (max(stream_window_steps, 1) + 1) * max_step_tokens
+        # KV のスロット: 指示の文の領域と、直近 stream_window_steps + 1 ステップ分のトークンのリング。
+        # 読み直すときはリングにせず、読み直す全ステップのトークンを先頭から順に書く
+        if fresh_window_steps > 0:
+            self.ring_capacity = fresh_window_steps * max_step_tokens
+        else:
+            self.ring_capacity = (max(stream_window_steps, 1) + 1) * max_step_tokens
         self.capacity = max_prompt_tokens + self.ring_capacity
 
         num_heads = self.vision_config["num_heads"]
@@ -169,7 +205,8 @@ class StreamEncoder:
         """文のトークン列の <|image_pad|> を画像のトークンの数だけ並べたものと、画像のトークンか。"""
         ids = self.tokenizer(text)["input_ids"]
         out, image = [], []
-        image_count = iter(self.image_token_counts)
+        # 読み直すときは複数のステップの画像が並ぶので、ステップの中の画像の並びを繰り返す
+        image_count = cycle(self.image_token_counts)
         for token in ids:
             if token == self.image_pad_id:
                 n = next(image_count)
@@ -187,7 +224,7 @@ class StreamEncoder:
         positions = []
         current = 0
         index = 0
-        grids = iter(self.grid_hw)
+        grids = cycle(self.grid_hw)
         while index < len(image):
             if image[index]:
                 gh, gw = next(grids)
@@ -269,6 +306,8 @@ class StreamEncoder:
         （L は詰め物をした長さ）を返す。あわせて詰め物つきの列での画像のトークンの位置と、このステップの
         詰め物でないトークンの数を返す。"""
         assert len(images) == len(self.grid_hw), (len(images), len(self.grid_hw))
+        if self.fresh_window_steps > 0:
+            return self._represent_fresh(images, scalar_obs, prev_action, reward, text, reset_state)
         if reset_state or self.stream_window_steps == 0:
             self._reset_stream()
         if self.next_position == 0:
@@ -294,3 +333,40 @@ class StreamEncoder:
         if len(self.live_steps) > self.stream_window_steps:
             self.live_steps.popleft()
         return out, np.nonzero(image)[0], length
+
+    def _represent_fresh(
+        self,
+        images: list[np.ndarray],
+        scalar_obs: np.ndarray,
+        prev_action: np.ndarray,
+        reward: float,
+        text: str,
+        reset_state: bool,
+    ) -> tuple[jax.Array, np.ndarray, int]:
+        """指示の文と直近 ``fresh_window_steps`` ステップ分の文と画像を、空の状態から 1 回の順伝播で読み、
+        最後のステップの画像のトークンの表現を返す。流れに 1 ステップずつ積んで読んだときと同じ並びの
+        トークンになる。"""
+        if reset_state:
+            self.fresh_steps.clear()
+        self.fresh_steps.append(
+            (self._step_text(scalar_obs, prev_action, reward), self.vision(np.stack(images)))
+        )
+        ids, image = self._step_ids(
+            f"{IM_START}user\n{text}\n" + "".join(step for step, _ in self.fresh_steps)
+        )
+        length = len(ids)
+        assert length <= self.capacity, (length, self.capacity)
+        self._reset_stream()
+        out = self._call(
+            ids,
+            image,
+            jnp.concatenate([tokens for _, tokens in self.fresh_steps]),
+            self._positions(image, 0),
+            np.arange(length),
+            np.zeros(self.capacity, dtype=bool),
+        )
+        return (
+            out[-self.num_positions :],
+            np.nonzero(image)[0][-self.num_positions :],
+            length,
+        )
