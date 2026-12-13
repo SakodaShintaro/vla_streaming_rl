@@ -3,9 +3,7 @@
 
 それぞれ networks/modules の次のクラスと同じ計算をする（既定の config の組み合わせだけを移植している）。
 
-- ``DiffusionPolicy``（policy_head.py）: x 予測の flow matching の方策と DACER2 の損失。
-- ``MeanFlowPolicy``（policy_head.py）: 区間の終わりの時刻も入力して平均の速度を学ぶ方策。どちらを使うかは
-  ``cfg["policy_kind"]`` が決める。
+- ``MeanFlowPolicy``（policy_head.py）: 区間の平均の速度を学ぶ 1 ステップの方策と、DACER2 の速度を使う損失。
 - ``TokenActionValueHead``（value_head.py）: 状態のトークンと行動のトークンを混ぜて読むスカラーの critic
   （``num_bins`` は 1 だけ）。
 - ``MeanFlowPredictionHead``（prediction_head.py）: 次の状態を MeanFlow で生成する予測ヘッドと内発報酬。
@@ -59,26 +57,20 @@ def timestep_embedding(t: jax.Array, dim: int) -> jax.Array:
 def init_policy(key: jax.Array, state_dim: int, action_dim: int, cfg: dict) -> dict:
     hidden_dim, block_num = cfg["policy_hidden_dim"], cfg["policy_block_num"]
     keys = jax.random.split(key, block_num + 5)
-    time_embeddings = {
-        "t1": nn.init_linear(keys[1], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
-        "t2": nn.init_linear(keys[2], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
-    }
-    if cfg["policy_kind"] == "diffusion":
-        pass
-    elif cfg["policy_kind"] == "meanflow":
-        # 区間の長さ t' - t の特徴
-        time_embeddings["i1"] = nn.init_linear(keys[3], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE)
-        time_embeddings["i2"] = nn.init_linear(keys[4], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE)
-    else:
-        assert False, cfg["policy_kind"]
-    time_dim = TIME_EMBEDDING_SIZE * (len(time_embeddings) // 2)
     return {
         "fc_in": nn.init_linear(
-            keys[0], state_dim + action_dim + time_dim + GAMMA_EMBEDDING_SIZE, hidden_dim
+            keys[0],
+            state_dim + action_dim + 2 * TIME_EMBEDDING_SIZE + GAMMA_EMBEDDING_SIZE,
+            hidden_dim,
         ),
         "fc_mid": [nn.init_simba(k, hidden_dim, nn.init_linear) for k in keys[5:]],
         "fc_out": nn.init_zero_linear(hidden_dim, action_dim),
-        **time_embeddings,
+        # 時刻 t の特徴
+        "t1": nn.init_linear(keys[1], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
+        "t2": nn.init_linear(keys[2], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
+        # 区間の長さ t' - t の特徴
+        "i1": nn.init_linear(keys[3], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
+        "i2": nn.init_linear(keys[4], TIME_EMBEDDING_SIZE, TIME_EMBEDDING_SIZE),
     }
 
 
@@ -89,26 +81,13 @@ def embed_time(first: dict, second: dict, t: jax.Array) -> jax.Array:
 
 
 def policy_forward(
-    p: dict,
-    a: jax.Array,
-    t: jax.Array,
-    t_end: jax.Array,
-    state: jax.Array,
-    feature: jax.Array,
-    cfg: dict,
+    p: dict, a: jax.Array, t: jax.Array, t_end: jax.Array, state: jax.Array, feature: jax.Array
 ) -> jax.Array:
-    """きれいな行動の予測 x (B, action_dim)。``t`` は行動 ``a`` の時刻 (B,)。
-
-    diffusion では時刻 t の瞬間の速度が (x - a) / (1 - t) で、``t_end`` は使わない。meanflow では区間
-    [t, t_end] の平均の速度が (x - a) / (1 - t)。
-    """
-    if cfg["policy_kind"] == "diffusion":
-        time_features = [embed_time(p["t1"], p["t2"], t)]
-    elif cfg["policy_kind"] == "meanflow":
-        time_features = [embed_time(p["t1"], p["t2"], t), embed_time(p["i1"], p["i2"], t_end - t)]
-    else:
-        assert False, cfg["policy_kind"]
-    x = nn.linear(p["fc_in"], jnp.concatenate([a, *time_features, state, feature], 1))
+    """きれいな行動の予測 x (B, action_dim)。``t`` は行動 ``a`` の時刻 (B,)、``t_end`` は区間の終わりの
+    時刻 (B,)。区間 [t, t_end] の平均の速度は (x - a) / (1 - t)。"""
+    t_emb = embed_time(p["t1"], p["t2"], t)
+    interval_emb = embed_time(p["i1"], p["i2"], t_end - t)
+    x = nn.linear(p["fc_in"], jnp.concatenate([a, t_emb, interval_emb, state, feature], 1))
     for block in p["fc_mid"]:
         x = nn.simba(block, x)
     return jnp.tanh(nn.linear(p["fc_out"], nn.layer_norm(x, 1e-5)))
@@ -116,13 +95,13 @@ def policy_forward(
 
 def denoise(p: dict, key: jax.Array, state: jax.Array, feature: jax.Array, cfg: dict) -> jax.Array:
     """状態 (B, state_dim) と割引率の特徴の行ごとの行動 (B, action_dim)。ノイズから denoising_time まで、
-    diffusion では瞬間の速度の Euler 法で、meanflow では区間ごとの平均の速度で進む。"""
+    区間ごとの平均の速度で進む。"""
     x_t = jax.random.normal(key, (state.shape[0], cfg["action_dim"]))
     dt = cfg["denoising_time"] / cfg["denoising_steps"]
     time = 0.0
     for _ in range(cfg["denoising_steps"]):
         t = jnp.full(state.shape[0], time)
-        pred = policy_forward(p, x_t, t, t + dt, state, feature, cfg)
+        pred = policy_forward(p, x_t, t, t + dt, state, feature)
         x_t = x_t + dt * (pred - x_t) / max(1e-4, 1.0 - time)
         time += dt
     return jnp.clip(x_t, -1.0, 1.0)
@@ -150,11 +129,9 @@ def gamma_actions(
 def actor_loss(
     policy: dict, value: dict, key: jax.Array, state: jax.Array, features: jax.Array, cfg: dict
 ):
-    """価値を最大にする方策の損失と、DACER2 の速度への回帰。価値ヘッドのパラメータには勾配を流さない。
-
-    回帰先は、diffusion では DACER2 の瞬間の速度 v そのもの、meanflow では v を瞬間の速度にした MeanFlow の
-    恒等式 u = v + (t' - t) * du/dt（du/dt は t' を固定して流れに沿った微分）。
-    """
+    """価値を最大にする方策の損失と、DACER2 の速度 v を瞬間の速度にした MeanFlow の恒等式
+    u = v + (t' - t) * du/dt（du/dt は t' を固定して流れに沿った微分）への回帰。価値ヘッドのパラメータには
+    勾配を流さない。"""
     if cfg["policy_detach_state"]:
         state = sg(state)
     k_action, k_time, k_noise, k_end = jax.random.split(key, 4)
@@ -175,31 +152,23 @@ def actor_loss(
     v = (1 - t) / t * q_grad + 1 / t * flat
     v = w_t * v / (jnp.linalg.norm(v, axis=1, keepdims=True) + 1e-8)
     state_rep, feature_rep = repeat_over_gammas(state, features)
-    if cfg["policy_kind"] == "diffusion":
-        t_end = t
-        target = a_t + (1 - t) * v
-        loss_name = "dacer_loss"
-    elif cfg["policy_kind"] == "meanflow":
-        t_end = t + jax.random.uniform(k_end, t.shape) * (1.0 - t)
-        # 予測 x の、流れに沿った t の微分。平均の速度 u = (x - a_t) / (1 - t) の微分は
-        # (1 - t) * du/dt = dx/dt - v + u なので、行動の空間での回帰先は
-        # a_t + (1 - t) * (v + (t' - t) * du/dt) = a_t + (1 - t) * v + (t' - t) * (dx/dt - v + u)
-        pred_now, dpred_dt = jax.jvp(
-            lambda a_, t_: policy_forward(
-                sg(policy), a_, t_[:, 0], t_end[:, 0], sg(state_rep), feature_rep, cfg
-            ),
-            (a_t, t),
-            (v, jnp.ones_like(t)),
-        )
-        u_now = (pred_now - a_t) / (1.0 - t)
-        target = a_t + (1 - t) * v + (t_end - t) * (dpred_dt - v + u_now)
-        loss_name = "mean_flow_loss"
-    else:
-        assert False, cfg["policy_kind"]
-    pred = policy_forward(policy, a_t, t[:, 0], t_end[:, 0], state_rep, feature_rep, cfg)
-    regression_loss = jnp.mean((pred - sg(target)) ** 2)
-    info = {"actor_loss": loss_q, loss_name: regression_loss, "policy_q": policy_q.mean()}
-    return loss_q + cfg["policy_loss_weight"] * regression_loss, info
+    t_end = t + jax.random.uniform(k_end, t.shape) * (1.0 - t)
+    # 予測 x の、流れに沿った t の微分。平均の速度 u = (x - a_t) / (1 - t) の微分は
+    # (1 - t) * du/dt = dx/dt - v + u なので、行動の空間での回帰先は
+    # a_t + (1 - t) * (v + (t' - t) * du/dt) = a_t + (1 - t) * v + (t' - t) * (dx/dt - v + u)
+    pred_now, dpred_dt = jax.jvp(
+        lambda a_, t_: policy_forward(
+            sg(policy), a_, t_[:, 0], t_end[:, 0], sg(state_rep), feature_rep
+        ),
+        (a_t, t),
+        (v, jnp.ones_like(t)),
+    )
+    u_now = (pred_now - a_t) / (1.0 - t)
+    target = sg(a_t + (1 - t) * v + (t_end - t) * (dpred_dt - v + u_now))
+    pred = policy_forward(policy, a_t, t[:, 0], t_end[:, 0], state_rep, feature_rep)
+    mean_flow_loss = jnp.mean((pred - target) ** 2)
+    info = {"actor_loss": loss_q, "mean_flow_loss": mean_flow_loss, "policy_q": policy_q.mean()}
+    return loss_q + cfg["mean_flow_loss_weight"] * mean_flow_loss, info
 
 
 # ---------------------------------------------------------------- 行動価値

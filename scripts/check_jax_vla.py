@@ -239,6 +239,8 @@ def check_heads() -> None:
         "fc_out": linear_params(policy.fc_out),
         "t1": linear_params(policy.t_embedder.mlp[0]),
         "t2": linear_params(policy.t_embedder.mlp[2]),
+        "i1": linear_params(policy.interval_embedder.mlp[0]),
+        "i2": linear_params(policy.interval_embedder.mlp[2]),
     }
     value_p = {
         "fc_in": linear_params(value.fc_in),
@@ -288,44 +290,14 @@ def check_heads() -> None:
         np.asarray(features),
     )
     t = torch.rand(B, device="cuda", generator=g)
+    t_end = t + torch.rand(B, device="cuda", generator=g) * (1 - t)
     gf = policy.gamma_features[-1:].expand(B, -1)
     with torch.no_grad():
-        ref = policy(actions, t, ref_state, gf).output
+        ref = policy(actions, t, t_end, ref_state, gf).output
     out = heads.policy_forward(
-        policy_p, to_jax(actions), to_jax(t), to_jax(t), to_jax(ref_state), to_jax(gf), hc
+        policy_p, to_jax(actions), to_jax(t), to_jax(t_end), to_jax(ref_state), to_jax(gf)
     )
     report("policy forward", ref.cpu().numpy(), np.asarray(out))
-
-    meanflow_cfg = compose_config(["agent=vla_jax", "env=car_racing", "policy_head=meanflow"])
-    meanflow_hc = network.head_config(meanflow_cfg, action_dim)
-    meanflow = hydra.utils.instantiate(meanflow_cfg.policy_head)(
-        state_dim=state_dim, action_dim=action_dim, token_dim=encoder.token_dim
-    ).cuda()
-    with torch.no_grad():
-        for p in meanflow.parameters():
-            p.add_(torch.randn_like(p) * 0.05)
-    meanflow_p = {
-        "fc_in": linear_params(meanflow.fc_in),
-        "fc_mid": [simba_params(b) for b in meanflow.fc_mid],
-        "fc_out": linear_params(meanflow.fc_out),
-        "t1": linear_params(meanflow.t_embedder.mlp[0]),
-        "t2": linear_params(meanflow.t_embedder.mlp[2]),
-        "i1": linear_params(meanflow.interval_embedder.mlp[0]),
-        "i2": linear_params(meanflow.interval_embedder.mlp[2]),
-    }
-    t_end = t + torch.rand(B, device="cuda", generator=g) * (1 - t)
-    with torch.no_grad():
-        ref = meanflow(actions, t, t_end, ref_state, gf).output
-    out = heads.policy_forward(
-        meanflow_p,
-        to_jax(actions),
-        to_jax(t),
-        to_jax(t_end),
-        to_jax(ref_state),
-        to_jax(gf),
-        meanflow_hc,
-    )
-    report("meanflow policy forward", ref.cpu().numpy(), np.asarray(out))
 
     with torch.no_grad():
         ref = value(ref_state, actions).output[..., 0]
