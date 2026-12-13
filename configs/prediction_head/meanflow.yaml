@@ -1,4 +1,3 @@
-# ヘッドの種類（jax_vla/heads.py での名前）
 kind: meanflow
 # 状態をトークンに分ける幅。エンコーダの token_dim と同じにする
 token_dim: 64

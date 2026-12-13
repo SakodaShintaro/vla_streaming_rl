@@ -1,4 +1,3 @@
-# ヘッドの種類（jax_vla/heads.py での名前）
 kind: meanflow
 hidden_dim: 512
 block_num: 1

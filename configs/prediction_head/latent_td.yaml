@@ -1,4 +1,3 @@
-# ヘッドの種類（jax_vla/heads.py での名前）
 kind: latent_td
 predictor_hidden_dim: 512
 predictor_block_num: 2
