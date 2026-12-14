@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """VLA のエージェント。凍結した VLM が観測を読み、ヘッドがリプレイバッファから off-policy で学ぶ。
 
-毎ティック、観測を読んでバッファに積み、``learning_starts`` を過ぎていればバッファから引いたバッチで 1 回
-更新してから、最新の窓から行動を選ぶ。``learning_starts`` までは一様乱数の行動を返す。最適化は actor・
+毎ティック、観測を読んでバッファに積み、積んだ遷移の優先度をその時点の TD 誤差で入れ、``learning_starts`` を
+過ぎていればバッファから引いたバッチで 1 回更新してから、最新の窓から行動を選ぶ。``learning_starts`` までは一様乱数の行動を返す。最適化は actor・
 critic（価値ヘッド）・LoRA の 3 つの AdamW で、勾配は方策ヘッド、それ以外のヘッドとエンコーダ、LoRA の
 3 組に分けてクリップする。
 
@@ -77,7 +77,9 @@ class JaxVLAAgent:
         }
         if streaming_update:
             self.opt_state["lora"] = lora_opt.init(network.lora)
-        self._learn_step = network.make_learn(actor_opt, critic_opt, lora_opt, max_grad_norm)
+        self._learn_step, self._td_error = network.make_learn(
+            actor_opt, critic_opt, lora_opt, max_grad_norm
+        )
 
         self.action_low = action_space.low
         self.action_high = action_space.high
@@ -152,13 +154,8 @@ class JaxVLAAgent:
             torch.from_numpy(np.asarray(reward, dtype=np.float32))
         ).numpy()
 
-    def _learn(self, global_step: int) -> dict[str, float]:
-        if not self.is_learning:
-            print(f"Start learning at global step {global_step}.")
-            self.is_learning = True
-        data = self.rb.sample(self.batch_size)
-        metrics = self.rb.batch_stats(data)
-        batch = {
+    def _batch(self, data: dict) -> dict:
+        return {
             "obs": data["obs"],
             "actions": data["actions"],
             "rewards": self._normalize(data["rewards"]),
@@ -166,6 +163,24 @@ class JaxVLAAgent:
             "scalar_obs": data["scalar_obs"],
             "weights": data["weights"],
         }
+
+    def _prioritize_latest(self) -> None:
+        """積んだばかりの遷移の優先度を、今の TD 誤差で入れる。"""
+        latest = self.rb.get_latest(self.window_len)
+        network = self.network
+        network.key, key = jax.random.split(network.key)
+        td_error = self._td_error(
+            network.params, network.stats, key, self._batch(latest), network.const
+        )
+        self.rb.update_priorities(latest["start_indices"], np.asarray(td_error))
+
+    def _learn(self, global_step: int) -> dict[str, float]:
+        if not self.is_learning:
+            print(f"Start learning at global step {global_step}.")
+            self.is_learning = True
+        data = self.rb.sample(self.batch_size)
+        metrics = self.rb.batch_stats(data)
+        batch = self._batch(data)
         streaming = None
         # エピソードをまたぐ窓では学習しない
         if self.streaming_update and not self._episode_start:
@@ -253,4 +268,6 @@ class JaxVLAAgent:
             normalized_action,
             scalar_obs,
         )
+        if self.rb.num_stored() >= self.window_len:
+            self._prioritize_latest()
         return metrics

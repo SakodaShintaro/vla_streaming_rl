@@ -36,7 +36,6 @@ class ReplayBuffer:
         self.actions = np.zeros((size, *action_shape), dtype=np.float32)
         self.scalar_obs = np.zeros((size, SCALAR_OBS_DIM), dtype=np.float32)
         self.priorities = np.zeros(size, dtype=np.float32)
-        self.max_priority = 1.0
         self.idx = 0
         self.full = False
 
@@ -51,7 +50,6 @@ class ReplayBuffer:
         self.dones[self.idx] = done
         self.actions[self.idx] = action
         self.scalar_obs[self.idx] = scalar_obs
-        self.priorities[self.idx] = self.max_priority
         self.idx = (self.idx + 1) % self.size
         self.full = self.full or self.idx == 0
 
@@ -95,9 +93,10 @@ class ReplayBuffer:
         return self._gather(seq_indices, weights)
 
     def update_priorities(self, start_indices: np.ndarray, td_errors: np.ndarray) -> None:
+        """窓の先頭の行に、その窓の優先度を入れる。積んだばかりの行で終わる窓は、引かれる前に ``get_latest``
+        の窓の TD 誤差でここに入れる。"""
         priorities = np.abs(td_errors) + self.priority_epsilon
         self.priorities[start_indices] = priorities
-        self.max_priority = max(self.max_priority, float(priorities.max()))
 
     def batch_stats(self, data: dict) -> dict[str, float]:
         """引いたバッチがバッファ全体と比べてどこに偏っているか（報酬を正規化する前のバッチ）。"""
@@ -112,7 +111,6 @@ class ReplayBuffer:
             "replay/event_frac_buffer": float((np.abs(self.rewards[:stored, 0]) > 0.3).mean()),
             "replay/priority_mean": float(self.priorities[starts].mean()),
             "replay/priority_mean_buffer": float(self.priorities[:stored].mean()),
-            "replay/priority_max": self.max_priority,
         }
 
     def get_latest(self, seq_len: int) -> dict:

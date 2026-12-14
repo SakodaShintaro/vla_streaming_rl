@@ -466,7 +466,8 @@ class JaxVLANetwork:
     # ------------------------------------------------------------ 学習
 
     def make_learn(self, actor_opt, critic_opt, lora_opt, max_grad_norm: float):
-        """jit した学習の 1 回の更新。``streaming`` が None ならリプレイの窓だけで学ぶ。"""
+        """jit した学習の 1 回の更新と、更新せずにバッチの TD 誤差 (B,) だけを返す関数。
+        学習の更新は、``streaming`` が None ならリプレイの窓だけで学ぶ。"""
         cfg = self.cfg
         frequencies = self.frequencies
         features = self.gamma_features
@@ -552,9 +553,12 @@ class JaxVLANetwork:
                 lora = optax.apply_updates(lora, updates)
             return new_params, lora, new_opt_state, new_stats, info, td_error
 
+        def td_error(params, stats, key, batch, const):
+            return loss_fn({"params": params}, stats, key, batch, None, const)[1][1]
+
         # パラメータと最適化器の状態と統計はその場で書き換える。LoRA は前のティックの読みが同じ配列を
         # 持っていることがあるので donate しない
-        return jax.jit(learn, donate_argnums=(0, 2, 3))
+        return jax.jit(learn, donate_argnums=(0, 2, 3)), jax.jit(td_error)
 
     def parameter_count(self) -> int:
         return sum(x.size for x in jax.tree.leaves((self.params, self.lora)))
