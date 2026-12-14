@@ -299,9 +299,8 @@ class MeanFlowPredictionHead(nn.Module):
         del next_action
         batch = state.shape[0]
         with torch.no_grad():
-            if batch > 1:
-                self.target_mean.lerp_(next_state.mean(dim=0), self.EMA_RATE)
-                self.target_var.lerp_(next_state.var(dim=0), self.EMA_RATE)
+            self.target_mean.lerp_(next_state.mean(dim=0), self.EMA_RATE)
+            self.target_var.lerp_((next_state - self.target_mean).pow(2).mean(dim=0), self.EMA_RATE)
             target = (next_state - self.target_mean) / torch.sqrt(self.target_var + 1e-4)
             target = target.view(batch, self.tokens_num, self.token_dim)
             samples = torch.sigmoid(
