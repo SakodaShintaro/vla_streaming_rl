@@ -666,9 +666,9 @@ def meanflow_loss(
     n, token_dim = state.shape[1] // cfg["pred_token_dim"], cfg["pred_token_dim"]
     next_state = sg(next_state)
     target_mean, target_var = stats["target_mean"], stats["target_var"]
-    if B > 1:
-        target_mean = lerp(target_mean, next_state.mean(0), MEANFLOW_EMA_RATE)
-        target_var = lerp(target_var, next_state.var(0, ddof=1), MEANFLOW_EMA_RATE)
+    # 分散は進めた平均からのずれの 2 乗で進める（バッチの中の分散を使わないので、バッチが 1 でも進む）
+    target_mean = lerp(target_mean, next_state.mean(0), MEANFLOW_EMA_RATE)
+    target_var = lerp(target_var, jnp.mean((next_state - target_mean) ** 2, 0), MEANFLOW_EMA_RATE)
     target = ((next_state - target_mean) / jnp.sqrt(target_var + 1e-4)).reshape(B, n, token_dim)
     k_time, k_noise, k_start = jax.random.split(key, 3)
     samples = jax.nn.sigmoid(jax.random.normal(k_time, (B, 2)) * cfg["time_sigma"] + cfg["time_mu"])
