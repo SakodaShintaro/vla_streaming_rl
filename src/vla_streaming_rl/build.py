@@ -26,7 +26,6 @@ def build_all(env: Env, args: DictConfig) -> tuple[JaxVLANetwork, JaxVLAAgent]:
         image_shapes=[env.observation_space[name].shape for name in image_names],
         action_dim=env.action_space.shape[0],
         args=args,
-        use_lora_gdn=args.streaming_update,
         # 乱数の鍵は seed_everything で決めた numpy の乱数から作る
         seed=int(np.random.randint(0, 2**31 - 1)),
     )

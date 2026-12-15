@@ -29,6 +29,7 @@ result_dir=~/data/$(date +%Y%m%d_%H%M%S)_${AGENT}_${ENV}
 uv run python scripts/train.py \
   agent=$AGENT \
   env=$ENV \
+  vla.use_lora_gdn=true \
   streaming_update=true \
   batch_size=1 \
   $STREAM_LR \

@@ -74,7 +74,6 @@ def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
         image_shapes=shapes,
         action_dim=env.action_space.shape[0],
         vla_config=cfg.vla,
-        use_lora_gdn=False,
         device="cuda",
     )
     # bf16 どうしの差は丸めで大きくなるので、fp32 の PyTorch 版を参照にして、PyTorch（bf16）と
@@ -85,7 +84,6 @@ def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
         image_shapes=shapes,
         action_dim=env.action_space.shape[0],
         vla_config=OmegaConf.merge(cfg.vla, {"load_in_4bit": False}),
-        use_lora_gdn=False,
         device="cuda",
     )
     torch_encoder32.vlm.float()
@@ -485,7 +483,6 @@ def check_heads(overrides: list[str]) -> None:
         image_shapes=[(3, 96, 96)],
         action_dim=action_dim,
         vla_config=cfg.vla,
-        use_lora_gdn=False,
         device="cuda",
     )
     state_dim = encoder.output_dim

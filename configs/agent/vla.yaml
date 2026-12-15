@@ -13,6 +13,8 @@ critic_lr: 1e-5
 lora_lr: 1e-5
 lora_beta1: 0.999
 weight_decay: 0.01
+# true なら、最新の遷移を毎ティックのバッチに 1 サンプル足し、その勾配で LoRA を RTRL で学ぶ（2層以上では
+# 層ごとに閉じた近似）。vla.use_lora_gdn が true のときだけ
 streaming_update: false
 # 行動を選ぶとき、方策から引いてこの数の候補のうち主の割引率の Q が最大のものを実行する（1 なら方策の行動そのまま）
 infer_best_of_n: 1
@@ -55,8 +57,9 @@ vla:
   max_step_tokens: 256
   # 指示の文のトークンの数の上限（KV の指示の文の領域の大きさ）
   max_prompt_tokens: 512
-  # streaming_update なら、ヘッドが読む層（image_layer_start の1層）の直前の num_lora_gdn_layers 層の
-  # GDN に LoRA を付け、その LoRA を RTRL で学ぶ（2層以上では層ごとに閉じた近似）
+  # true なら、ヘッドが読む層（image_layer_start の1層）の直前の num_lora_gdn_layers 層の GDN に LoRA を
+  # 付ける。その LoRA は streaming_update で学ぶ
+  use_lora_gdn: false
   # LoRA 付きの GDN の層の数。image_layer_start が 23 なら 3 で層 20〜22（言語モデルの確認では3層で初めて記憶が効いた）
   num_lora_gdn_layers: 3
   # LoRA のランクと alpha（delta W = alpha / rank * B A）

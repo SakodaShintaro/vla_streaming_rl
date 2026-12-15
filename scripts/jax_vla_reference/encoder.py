@@ -89,7 +89,6 @@ class ReferenceEncoder(nn.Module):
         image_shapes: list[tuple[int, ...]],
         action_dim: int,
         vla_config: DictConfig,
-        use_lora_gdn: bool,
         device: str,
     ) -> None:
         super().__init__()
@@ -110,7 +109,7 @@ class ReferenceEncoder(nn.Module):
         self._reset_stream()
         assert vla_config.fresh_window_steps >= 0, vla_config.fresh_window_steps
         # 毎ステップ読み直すと再帰の状態を持ち越さないので、RTRL の LoRA とは併用しない
-        assert not (use_lora_gdn and vla_config.fresh_window_steps > 0)
+        assert not (vla_config.use_lora_gdn and vla_config.fresh_window_steps > 0)
         self.fresh_window_steps = vla_config.fresh_window_steps
         # 読み直す直近のステップごとの (文, 画像の並び)
         self.fresh_steps: deque[tuple[str, list[torch.Tensor]]] = deque(
@@ -118,7 +117,7 @@ class ReferenceEncoder(nn.Module):
         )
         self.image_layers = slice(vla_config.image_layer_start, vla_config.image_layer_stop)
         self.image_pad_id = self.processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")
-        self.use_lora_gdn = use_lora_gdn
+        self.use_lora_gdn = vla_config.use_lora_gdn
         if self.use_lora_gdn:
             # hidden_states[i] は層 i - 1 の出力なので、ヘッドが読む層を出すのは層 start - 1。
             # LoRA 付きの GDN の層はそこまでの num_lora_gdn_layers 層で、表現は最も下の層の入力

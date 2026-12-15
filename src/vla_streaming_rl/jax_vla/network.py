@@ -280,15 +280,14 @@ class JaxVLANetwork:
         image_shapes: list[tuple[int, ...]],
         action_dim: int,
         args: DictConfig,
-        use_lora_gdn: bool,
         seed: int,
     ) -> None:
         vla = args.vla
         self.cfg = head_config(args, action_dim)
         cfg = self.cfg
-        self.use_lora_gdn = use_lora_gdn
-        lora_start = vla.image_layer_start - vla.num_lora_gdn_layers if use_lora_gdn else None
-        if use_lora_gdn:
+        self.use_lora_gdn = vla.use_lora_gdn
+        lora_start = vla.image_layer_start - vla.num_lora_gdn_layers if self.use_lora_gdn else None
+        if self.use_lora_gdn:
             assert vla.image_layer_stop == vla.image_layer_start + 1
             assert vla.num_lora_gdn_layers >= 1, vla.num_lora_gdn_layers
         self.encoder = StreamEncoder(
@@ -330,7 +329,7 @@ class JaxVLANetwork:
         self.lora_scale = vla.gdn_lora_alpha / vla.gdn_lora_rank
         self.lora: list[dict] = []
         self.const = {"bases": [], "frozen": []}
-        if use_lora_gdn:
+        if self.use_lora_gdn:
             layers = self.encoder.weights["text"]["layers"]
             for index, key in zip(
                 range(lora_start, vla.image_layer_start),
