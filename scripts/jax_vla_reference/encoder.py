@@ -59,8 +59,8 @@ class ReferenceEncoder(nn.Module):
     画像を、1本の user ターンの流れとしてキャッシュ（GDN の層の再帰状態と、full attention の層の
     KV）に積んで読む。``stream_window_steps`` が 0 なら、毎ステップ流れを空にして、指示の文と
     そのステップだけを読ませる（VLM の中では履歴を使わない）。0 より大きければ流れはエピソードの
-    始めでだけ空にし、full attention の層の KV は指示の文（attention sink）と直近の
-    ``stream_window_steps`` ステップの分だけ残す。
+    始めでだけ空にし、full attention の層の KV は直近の ``stream_window_steps`` ステップの分だけ残す
+    （指示の文は最初のステップと一緒に落とす）。
 
     ``to_state`` は保存した表現を位置ごとに ``token_dim`` へ射影し、同じステップの前の行動・
     報酬・スカラーの観測（global_step を除く）をそれぞれ ``token_dim`` 幅のトークンにした
@@ -301,18 +301,14 @@ class ReferenceEncoder(nn.Module):
         return positions.view(1, 1, -1).expand(3, 1, -1)
 
     def _drop_oldest_step(self) -> None:
-        """full attention の層の KV から、指示の文の直後にある最も古いステップの分を捨てる。"""
-        drop_len = self.stream_step_lens.pop(0)
-        keep_head = slice(0, self.stream_prompt_len)
-        keep_tail = slice(self.stream_prompt_len + drop_len, None)
+        """full attention の層の KV から、最も古いステップの分を捨てる。指示の文は最初のステップと
+        一緒に捨てる。"""
+        drop_len = self.stream_prompt_len + self.stream_step_lens.pop(0)
+        self.stream_prompt_len = 0
         for layer in self.stream_cache.layers:
             if not isinstance(layer, LinearAttentionCacheLayerMixin):
-                layer.keys = torch.cat(
-                    [layer.keys[..., keep_head, :], layer.keys[..., keep_tail, :]], dim=-2
-                )
-                layer.values = torch.cat(
-                    [layer.values[..., keep_head, :], layer.values[..., keep_tail, :]], dim=-2
-                )
+                layer.keys = layer.keys[..., drop_len:, :]
+                layer.values = layer.values[..., drop_len:, :]
 
     def step_inputs(
         self,

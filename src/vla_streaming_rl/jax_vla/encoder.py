@@ -2,8 +2,8 @@
 """凍結した Qwen3.5 に観測を読ませるエンコーダ。
 
 VLM は指示の文と、ステップごとの前の行動・報酬・スカラーの観測（global_step を除く）の文と画像を、1 本の
-user ターンの流れとして読む。指示の文は sink として残し、full attention の層の KV は直近
-``stream_window_steps`` ステップの分だけ残す。GDN の層の状態はエピソードの間ずっと持ち越す。KV の持ち方と
+user ターンの流れとして読む。full attention の層の KV は直近 ``stream_window_steps`` ステップの分だけ残し、
+指示の文は最初のステップと一緒に窓から落とす。GDN の層の状態はエピソードの間ずっと持ち越す。KV の持ち方と
 詰め物は qwen.py の説明を参照。
 """
 
@@ -313,4 +313,6 @@ class StreamEncoder:
         self.ring_head = (self.ring_head + length) % self.ring_capacity
         if len(self.live_steps) > self.stream_window_steps:
             self.live_steps.popleft()
+            # 指示の文は、最初のステップと一緒に窓から落とす
+            self.prompt_len = 0
         return out, np.nonzero(image)[0], length

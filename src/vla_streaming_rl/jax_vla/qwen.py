@@ -6,7 +6,7 @@ transformers の Qwen3_5ForConditionalGeneration を bf16 で読んだときと�
 （main_ws/exp2/qwen_rtrl.py、vl/stream.py）の実装を bf16 用に書き直したもの。
 
 ストリーミングの形:
-- 流れの先頭で指示の文を読み、full attention の層の KV のうち指示の文の分は常に残す（attention sink）。
+- 流れの先頭で指示の文を読み、full attention の層の KV のうち指示の文の分は最初のステップと一緒に窓から落とす。
 - 1 ステップ分のトークン（文と画像）を、詰め物で 64 の倍数の長さにして 1 回の jit した関数で読む。
   詰め物のトークンは GDN の状態を変えず（減衰 0、beta 0）、KV にも書かない。
 - full attention の層の KV は、指示の文の領域と、ステップのトークンを順に書くリング（トークン単位）に
