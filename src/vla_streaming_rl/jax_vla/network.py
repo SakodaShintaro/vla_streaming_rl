@@ -296,9 +296,7 @@ class JaxVLANetwork:
             vla.image_layer_start,
             vla.image_layer_stop,
             lora_start,
-            vla.stream_window_steps,
-            vla.max_step_tokens,
-            vla.max_prompt_tokens,
+            vla.stream_window_tokens,
         )
         self.num_positions = self.encoder.num_positions
         self.hidden_size = self.encoder.hidden_size

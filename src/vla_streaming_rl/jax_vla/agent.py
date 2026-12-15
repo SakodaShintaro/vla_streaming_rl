@@ -22,6 +22,7 @@ import optax
 import torch
 
 from vla_streaming_rl.agents.step_result import StepResult
+from vla_streaming_rl.jax_vla.encoder import IM_START
 from vla_streaming_rl.jax_vla.network import ACTOR_KEYS, CRITIC_KEYS, JaxVLANetwork
 from vla_streaming_rl.jax_vla.replay_buffer import ReplayBuffer
 from vla_streaming_rl.reward_scaler import FixedRewardScaler, RewardScaler
@@ -259,8 +260,15 @@ class JaxVLAAgent:
         normalized_action = ((self.prev_action - self.action_bias) / self.action_scale).astype(
             np.float32
         )
+        # エピソードの始めは user ターンを開いて指示の文から読ませる。他のステップでは空にする
+        instruction = f"{IM_START}user\n{self.instruction}\n" if self._episode_start else ""
         image = self.network.represent(
-            images, scalar_obs, normalized_action, shaped_reward, self.instruction, reset_state
+            images,
+            scalar_obs,
+            normalized_action,
+            shaped_reward,
+            instruction,
+            reset_state,
         )
         self.latest_image = image.astype(jnp.bfloat16)
         self.rb.add(

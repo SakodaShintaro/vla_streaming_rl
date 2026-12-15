@@ -20,7 +20,7 @@ from jax_vla_reference.self_attention import (
     SpatialTransformerBlock,
     get_fourier_embeds_from_coordinates,
 )
-from vla_streaming_rl.jax_vla.encoder import IM_START, IMAGE_PLACEHOLDER, step_text_items
+from vla_streaming_rl.jax_vla.encoder import IMAGE_PLACEHOLDER, step_text_items
 from vla_streaming_rl.scalar_obs import STATE_SCALAR_INDICES
 from vla_streaming_rl.vlm_backbone import load_model
 
@@ -55,12 +55,10 @@ class ReferenceEncoder(nn.Module):
     処理は2段に分かれる。``represent`` はこのステップを VLM に読ませ、画像のトークンの表現
     （画像ごとのトークンの格子を並べたもの）を返す。この表現はバッファに保存して使い回す。
 
-    VLM は指示の文と、ステップごとの前の行動・報酬・スカラーの観測（global_step を除く）の文と
-    画像を、1本の user ターンの流れとしてキャッシュ（GDN の層の再帰状態と、full attention の層の
-    KV）に積んで読む。``stream_window_steps`` が 0 なら、毎ステップ流れを空にして、指示の文と
-    そのステップだけを読ませる（VLM の中では履歴を使わない）。0 より大きければ流れはエピソードの
-    始めでだけ空にし、full attention の層の KV は直近の ``stream_window_steps`` ステップの分だけ残す
-    （指示の文は最初のステップと一緒に落とす）。
+    VLM はステップごとの指示の文・前の行動・報酬・スカラーの観測（global_step を除く）の文と
+    画像を、1本の流れとしてキャッシュ（GDN の層の再帰状態と、full attention の層の
+    KV）に積んで読む。流れは ``represent`` の ``reset_state`` でだけ空にし、full attention の層の KV は
+    直近の ``stream_window_tokens`` 個のトークンの分だけ残す。
 
     ``to_state`` は保存した表現を位置ごとに ``token_dim`` へ射影し、同じステップの前の行動・
     報酬・スカラーの観測（global_step を除く）をそれぞれ ``token_dim`` 幅のトークンにした
@@ -98,8 +96,8 @@ class ReferenceEncoder(nn.Module):
         # 流れを読み続けると位置が大きくなるので、角度を mod 2π で計算する版に差し替える
         self.vlm.model.language_model.rotary_emb = ExactPhaseRotaryEmbedding(text_config).to(device)
         self.vlm_hidden_size = self.vlm.config.text_config.hidden_size
-        assert vla_config.stream_window_steps >= 0, vla_config.stream_window_steps
-        self.stream_window_steps = vla_config.stream_window_steps
+        assert vla_config.stream_window_tokens >= 1, vla_config.stream_window_tokens
+        self.stream_window_tokens = vla_config.stream_window_tokens
         self._reset_stream()
         self.image_layers = slice(vla_config.image_layer_start, vla_config.image_layer_stop)
         self.image_pad_id = self.processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")
@@ -183,12 +181,11 @@ class ReferenceEncoder(nn.Module):
         scalar_obs: np.ndarray,
         prev_action: np.ndarray,
         reward: float,
-        text: str,
+        instruction: str,
         reset_state: bool,
     ) -> torch.Tensor:
         """[0, 1] の画像 (3, H, W) の並びと文を VLM に読ませ、バッファに保存する画像のトークンの
-        表現 (num_positions, hidden_size) を返す。``reset_state``（エピソードの始め）か
-        ``stream_window_steps`` が 0 なら流れを空にしてから、前の行動 (action_dim,) と受け取った
+        表現 (num_positions, hidden_size) を返す。``reset_state`` なら流れを空にしてから、前の行動 (action_dim,) と受け取った
         報酬とスカラーの観測 (SCALAR_OBS_DIM,) を書いた文と画像を流れに積む。
 
         ``use_lora_gdn`` でなければ、表現は画像のトークンの活性の ``image_layers`` の層での平均。
@@ -200,12 +197,10 @@ class ReferenceEncoder(nn.Module):
         並べたもの。各層が自分の LoRA の感度だけを運ぶ（層ごとに閉じた近似）。"""
         assert len(images) == self.images_num, (len(images), self.images_num)
         with torch.no_grad():
-            if reset_state or self.stream_window_steps == 0:
+            if reset_state:
                 self._reset_stream()
-            if self.stream_next_position == 0:
-                self._read_prompt(text)
             inputs, step_positions = self.step_inputs(
-                images, scalar_obs, prev_action, reward, self.stream_next_position
+                images, scalar_obs, prev_action, reward, instruction, self.stream_next_position
             )
             self.stream_next_position = int(step_positions.max()) + 1
             # プロセッサの attention_mask はこの分の長さしかなく、キャッシュに積んだ分を覆わないので
@@ -221,9 +216,11 @@ class ReferenceEncoder(nn.Module):
                 output_hidden_states=True,
                 logits_to_keep=1,
             )
-            self.stream_step_lens.append(inputs["input_ids"].shape[1])
-            if len(self.stream_step_lens) > self.stream_window_steps:
-                self._drop_oldest_step()
+            # full attention の層の KV は直近のトークンの分だけ残す
+            for layer in self.stream_cache.layers:
+                if not isinstance(layer, LinearAttentionCacheLayerMixin):
+                    layer.keys = layer.keys[..., -self.stream_window_tokens :, :]
+                    layer.values = layer.values[..., -self.stream_window_tokens :, :]
 
         if not self.use_lora_gdn:
             return self._image_tokens(inputs["input_ids"], step_outputs)
@@ -273,42 +270,9 @@ class ReferenceEncoder(nn.Module):
         )
 
     def _reset_stream(self) -> None:
-        """エピソードの流れを空にする。キャッシュと、次に読むトークンの位置（M-RoPE の位置）、
-        full attention の層の KV のうち指示の文の長さと、残しているステップごとの長さ。"""
+        """エピソードの流れを空にする。キャッシュと、次に読むトークンの位置（M-RoPE の位置）。"""
         self.stream_cache = DynamicCache(config=self.vlm.config.text_config)
         self.stream_next_position = 0
-        self.stream_prompt_len = 0
-        self.stream_step_lens: list[int] = []
-
-    def _read_prompt(self, text: str) -> None:
-        """流れの先頭で user ターンを開き、指示の文を読ませてキャッシュに積む。"""
-        prompt_ids = self.processor.tokenizer(f"{IM_START}user\n{text}\n", return_tensors="pt")[
-            "input_ids"
-        ].to(self.device)
-        self.stream_prompt_len = prompt_ids.shape[1]
-        self.vlm(
-            input_ids=prompt_ids,
-            position_ids=self._text_positions(self.stream_prompt_len),
-            cache=self.stream_cache,
-            use_cache=True,
-            logits_to_keep=1,
-        )
-        self.stream_next_position = self.stream_prompt_len
-
-    def _text_positions(self, length: int) -> torch.Tensor:
-        """流れの続きに読む文の M-RoPE の位置 (3, 1, length)。文では3成分とも同じ。"""
-        positions = torch.arange(length, device=self.device) + self.stream_next_position
-        return positions.view(1, 1, -1).expand(3, 1, -1)
-
-    def _drop_oldest_step(self) -> None:
-        """full attention の層の KV から、最も古いステップの分を捨てる。指示の文は最初のステップと
-        一緒に捨てる。"""
-        drop_len = self.stream_prompt_len + self.stream_step_lens.pop(0)
-        self.stream_prompt_len = 0
-        for layer in self.stream_cache.layers:
-            if not isinstance(layer, LinearAttentionCacheLayerMixin):
-                layer.keys = layer.keys[..., drop_len:, :]
-                layer.values = layer.values[..., drop_len:, :]
 
     def step_inputs(
         self,
@@ -316,12 +280,13 @@ class ReferenceEncoder(nn.Module):
         scalar_obs: np.ndarray,
         prev_action: np.ndarray,
         reward: float,
+        instruction: str,
         start_position: int,
     ) -> tuple[dict, torch.Tensor]:
-        """このステップの文と画像のプロセッサの入力と、流れの位置 ``start_position`` から続ける
+        """``instruction`` を前に付けたこのステップの文と画像のプロセッサの入力と、流れの位置 ``start_position`` から続ける
         M-RoPE の位置 (3, 1, L)。"""
         inputs = self.processor(
-            text=[self._step_text(scalar_obs, prev_action, reward)],
+            text=[instruction + self._step_text(scalar_obs, prev_action, reward)],
             images=list(images),
             return_tensors="pt",
             do_rescale=False,

@@ -39,16 +39,11 @@ vla:
   token_mixer_layers: 2
   token_mixer_heads: 4
   token_mixer_layer_scale_init: 0.0001
-  # VLM は指示の文に続けて、ステップごとの前の行動と報酬とスカラーの観測の文と画像を1本の流れとして読み続ける。
-  # full attention の層の KV に残す直近のステップの数。指示の文は最初のステップと一緒に窓から落とす。
-  # GDN の層の再帰状態は窓に関係なくエピソードの間ずっと持ち越す。
-  # 0 なら毎ステップ流れを空にし、GDN の層の状態も持ち越さない（履歴を使わない）
-  stream_window_steps: 256
-  # 1 ステップ（前の行動・報酬・スカラーの観測の文と画像）のトークンの数の上限。full attention の層の KV の
-  # スロットを (stream_window_steps + 1) * max_step_tokens 個先に確保する
-  max_step_tokens: 256
-  # 指示の文のトークンの数の上限（KV の指示の文の領域の大きさ）
-  max_prompt_tokens: 512
+  # VLM はステップごとの文（エピソードの始めは指示の文から始まる。続けて前の行動と報酬とスカラーの観測）と画像を
+  # 1本の流れとして読み続ける。full attention の層の KV に残す直近のトークンの数（Animal-AI では 1 ステップが
+  # 約 170 トークンなので、約 256 ステップ分）。最も古いトークンから落とす。1 ステップのトークンの数以上にする。
+  # GDN の層の再帰状態は窓に関係なく持ち越す。
+  stream_window_tokens: 44032
   # true なら、ヘッドが読む層（image_layer_start の1層）の直前の num_lora_gdn_layers 層の GDN に LoRA を
   # 付ける。その LoRA は streaming_update で学ぶ
   use_lora_gdn: false

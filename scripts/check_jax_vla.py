@@ -6,8 +6,8 @@
 - heads: ヘッドの重みを PyTorch から写し、状態の作り方と、同じ乱数でのヘッドの損失・勾配・状態を比べる
 - lora: LoRA 付きの GDN の層の出力と RTRL の感度を LoRAGDNLayer と比べる
 
-    uv run python scripts/check_jax_vla.py --part encoder --steps 24 --window 4 --overrides
-    uv run python scripts/check_jax_vla.py --part heads --steps 0 --window 0 \
+    uv run python scripts/check_jax_vla.py --part encoder --steps 24 --window 1000 --overrides
+    uv run python scripts/check_jax_vla.py --part heads --steps 0 --window 1 \
         --overrides policy_head=tanh value_head=hyperspherical value_head.num_bins=51
 """
 
@@ -18,7 +18,7 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--part", choices=["encoder", "heads", "lora"], required=True)
     parser.add_argument("--steps", type=int, required=True)
-    parser.add_argument("--window", type=int, required=True, help="encoder: stream_window_steps")
+    parser.add_argument("--window", type=int, required=True, help="encoder: stream_window_tokens")
     parser.add_argument(
         "--overrides", nargs="*", required=True, help="hydra の上書き（例: policy_head=tanh）"
     )
@@ -60,10 +60,10 @@ def report(name: str, ref: np.ndarray, out: np.ndarray) -> float:
 def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
     from jax_vla_reference.encoder import ReferenceEncoder
 
-    from vla_streaming_rl.jax_vla.encoder import StreamEncoder
+    from vla_streaming_rl.jax_vla.encoder import IM_START, StreamEncoder
 
     cfg = compose_config(
-        ["agent=vla", "env=car_racing", f"vla.stream_window_steps={window}", *overrides]
+        ["agent=vla", "env=car_racing", f"vla.stream_window_tokens={window}", *overrides]
     )
     env = make_env(cfg.env_id, cfg.env_factory, result_dir=None, seed=0)
     names = image_obs_names(env.observation_space)
@@ -89,20 +89,18 @@ def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
         image_layer_start=cfg.vla.image_layer_start,
         image_layer_stop=cfg.vla.image_layer_stop,
         lora_start=None,
-        stream_window_steps=cfg.vla.stream_window_steps,
-        max_step_tokens=cfg.vla.max_step_tokens,
-        max_prompt_tokens=cfg.vla.max_prompt_tokens,
+        stream_window_tokens=cfg.vla.stream_window_tokens,
     )
-    instruction = "Drive the red car along the gray road."
+    instruction = f"{IM_START}user\nDrive the red car along the gray road.\n"
     # 前処理とトークン列が同じか
     obs, info = env.reset(seed=0)
     images = [obs[name] for name in names]
     scalar_obs = read_scalar_obs(obs)
     action = np.zeros(3, dtype=np.float32)
     inputs, _ = torch_encoder.step_inputs(
-        [torch.from_numpy(i).cuda() for i in images], scalar_obs, action, 0.0, 0
+        [torch.from_numpy(i).cuda() for i in images], scalar_obs, action, 0.0, instruction, 0
     )
-    ids, _ = jax_encoder._step_ids(jax_encoder._step_text(scalar_obs, action, 0.0))
+    ids, _ = jax_encoder._step_ids(instruction + jax_encoder._step_text(scalar_obs, action, 0.0))
     assert (inputs["input_ids"][0].cpu().numpy() == ids).all()
     from vla_streaming_rl.jax_vla import qwen
 
@@ -128,25 +126,30 @@ def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
     worst_torch, worst_jax = 0.0, 0.0
     rng = np.random.default_rng(0)
     for step in range(steps):
-        reset = step == 0 or step == steps // 2
+        # 流れを空にしないエピソードの始めと、空にするエピソードの始めを 1 回ずつ通す
+        episode_start = step == 0 or step == steps // 3 or step == 2 * steps // 3
+        reset = step == 0 or step == 2 * steps // 3
+        step_instruction = instruction if episode_start else ""
         reward = float(rng.normal())
         torch_images = [torch.from_numpy(i).cuda() for i in images]
         with torch.no_grad():
             ref = (
                 torch_encoder32.represent(
-                    torch_images, scalar_obs, action, reward, instruction, reset
+                    torch_images, scalar_obs, action, reward, step_instruction, reset
                 )
                 .cpu()
                 .numpy()
             )
             bf16 = (
                 torch_encoder.represent(
-                    torch_images, scalar_obs, action, reward, instruction, reset
+                    torch_images, scalar_obs, action, reward, step_instruction, reset
                 )
                 .cpu()
                 .numpy()
             )
-        out, _, _ = jax_encoder.represent(images, scalar_obs, action, reward, instruction, reset)
+        out, _, _ = jax_encoder.represent(
+            images, scalar_obs, action, reward, step_instruction, reset
+        )
         worst_torch = max(worst_torch, report(f"step {step} torch bf16 vs fp32", ref, bf16))
         worst_jax = max(worst_jax, report(f"step {step} jax bf16 vs fp32", ref, np.asarray(out)))
         action = rng.uniform(-1, 1, 3).astype(np.float32)

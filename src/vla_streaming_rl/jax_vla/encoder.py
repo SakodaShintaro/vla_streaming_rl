@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: MIT
 """凍結した Qwen3.5 に観測を読ませるエンコーダ。
 
-VLM は指示の文と、ステップごとの前の行動・報酬・スカラーの観測（global_step を除く）の文と画像を、1 本の
-user ターンの流れとして読む。full attention の層の KV は直近 ``stream_window_steps`` ステップの分だけ残し、
-指示の文は最初のステップと一緒に窓から落とす。GDN の層の状態はエピソードの間ずっと持ち越す。KV の持ち方と
+VLM はステップごとの指示の文・前の行動・報酬・スカラーの観測（global_step を除く）の文と画像を、1 本の流れとして
+読む。full attention の層の KV は直近 ``stream_window_tokens`` 個のトークンの分だけ残す。GDN の層の状態はエピソードの間ずっと持ち越す。KV の持ち方と
 詰め物は qwen.py の説明を参照。
 """
 
-from collections import deque
 from itertools import cycle
 
 import jax
@@ -59,9 +57,7 @@ class StreamEncoder:
         image_layer_start: int,
         image_layer_stop: int,
         lora_start: int | None,
-        stream_window_steps: int,
-        max_step_tokens: int,
-        max_prompt_tokens: int,
+        stream_window_tokens: int,
     ) -> None:
         config = qwen.load_config(model_id)
         self.text_config = config["text_config"]
@@ -79,10 +75,9 @@ class StreamEncoder:
         self.weights = qwen.load_weights(model_id, image_layer_stop - 1)
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
         self.image_pad_id = self.tokenizer.convert_tokens_to_ids("<|image_pad|>")
-        assert stream_window_steps >= 0, stream_window_steps
-        self.stream_window_steps = stream_window_steps
-        self.max_step_tokens = max_step_tokens
-        self.max_prompt_tokens = max_prompt_tokens
+        assert stream_window_tokens >= 1, stream_window_tokens
+        # full attention の層の KV のスロットの数。直近のトークンを順に書くリング
+        self.capacity = stream_window_tokens
 
         # 観測の画像ごとのパッチの格子。プロセッサと同じく smart_resize の大きさに変えてから切る。
         # 行列で大きさを変えるので、画像はすべて同じ大きさにする
@@ -106,10 +101,6 @@ class StreamEncoder:
         self.num_positions = sum(self.image_token_counts)
         self.hidden_size = self.text_config["hidden_size"]
         self.vision_tables = qwen.vision_tables(self.grid_hw, self.vision_config)
-
-        # KV のスロット: 指示の文の領域と、直近 stream_window_steps + 1 ステップ分のトークンのリング
-        self.ring_capacity = (max(stream_window_steps, 1) + 1) * max_step_tokens
-        self.capacity = max_prompt_tokens + self.ring_capacity
 
         num_heads = self.vision_config["num_heads"]
         vision_config = self.vision_config
@@ -175,10 +166,8 @@ class StreamEncoder:
             self.weights["text"], self.num_layers, self.text_config, self.capacity
         )
         self.next_position = 0
-        self.prompt_len = 0
-        self.ring_head = 0
-        # 窓に残しているステップごとの (リングの先頭, 長さ)
-        self.live_steps: deque[tuple[int, int]] = deque()
+        # これまでに KV に書いたトークンの数
+        self.tokens_written = 0
 
     def _step_text(self, scalar_obs: np.ndarray, prev_action: np.ndarray, reward: float) -> str:
         scalars = ", ".join(item for _, item in step_text_items(scalar_obs, prev_action, reward))
@@ -259,60 +248,31 @@ class StreamEncoder:
         )
         return out
 
-    def _read_prompt(self, text: str) -> None:
-        """流れの先頭で user ターンを開き、指示の文を読ませて KV の指示の文の領域に積む。"""
-        ids = np.asarray(self.tokenizer(f"{IM_START}user\n{text}\n")["input_ids"], dtype=np.int32)
-        assert len(ids) <= self.max_prompt_tokens, (len(ids), self.max_prompt_tokens)
-        positions = np.repeat(np.arange(len(ids))[:, None], 3, axis=1)
-        self._call(
-            ids,
-            np.zeros(len(ids), dtype=bool),
-            jnp.zeros((0, self.hidden_size), jnp.bfloat16),
-            positions,
-            np.arange(len(ids)),
-            np.zeros(self.capacity, dtype=bool),
-        )
-        self.prompt_len = len(ids)
-        self.next_position = len(ids)
-
     def represent(
         self,
         images: list[np.ndarray],
         scalar_obs: np.ndarray,
         prev_action: np.ndarray,
         reward: float,
-        text: str,
+        instruction: str,
         reset_state: bool,
     ) -> tuple[jax.Array, np.ndarray, int]:
-        """[0, 1] の画像 (3, H, W) の並びと文を流れに積んで読む。``lora_start`` がなければ画像の
-        トークンの表現 (num_positions, hidden_size)、あれば LoRA 付きの最も下の層の入力 (L, hidden_size)
-        （L は詰め物をした長さ）を返す。あわせて詰め物つきの列での画像のトークンの位置と、このステップの
-        詰め物でないトークンの数を返す。"""
+        """[0, 1] の画像 (3, H, W) の並びと文を流れに積んで読む。``instruction`` はこのステップの文の前に
+        そのまま付ける。``lora_start`` がなければ画像のトークンの表現 (num_positions, hidden_size)、あれば
+        LoRA 付きの最も下の層の入力 (L, hidden_size)（L は詰め物をした長さ）を返す。あわせて詰め物つきの
+        列での画像のトークンの位置と、このステップの詰め物でないトークンの数を返す。"""
         assert len(images) == len(self.grid_hw), (len(images), len(self.grid_hw))
-        if reset_state or self.stream_window_steps == 0:
+        if reset_state:
             self._reset_stream()
-        if self.next_position == 0:
-            self._read_prompt(text)
-        ids, image = self._step_ids(self._step_text(scalar_obs, prev_action, reward))
+        ids, image = self._step_ids(instruction + self._step_text(scalar_obs, prev_action, reward))
         length = len(ids)
-        assert length <= self.max_step_tokens, (length, self.max_step_tokens)
+        assert length <= self.capacity, (length, self.capacity)
         positions = self._positions(image, self.next_position)
         self.next_position = int(positions.max()) + 1
         image_tokens = self.vision(np.stack(images))
-        ring = (self.ring_head + np.arange(length)) % self.ring_capacity
-        live = np.zeros(self.ring_capacity, dtype=bool)
-        for start, n in self.live_steps:
-            live[(start + np.arange(n)) % self.ring_capacity] = True
-        # 書くスロットが窓に残しているステップのものと重ならないこと（max_step_tokens が足りない）
-        assert not live[ring].any(), "KV ring overflow: raise max_step_tokens"
-        key_valid = np.concatenate([np.arange(self.max_prompt_tokens) < self.prompt_len, live])
-        out = self._call(
-            ids, image, image_tokens, positions, self.max_prompt_tokens + ring, key_valid
-        )
-        self.live_steps.append((self.ring_head, length))
-        self.ring_head = (self.ring_head + length) % self.ring_capacity
-        if len(self.live_steps) > self.stream_window_steps:
-            self.live_steps.popleft()
-            # 指示の文は、最初のステップと一緒に窓から落とす
-            self.prompt_len = 0
+        # 直前までの stream_window_tokens 個のトークンを読んでから、最も古いものの上にこのステップの分を書く
+        ring = (self.tokens_written + np.arange(length)) % self.capacity
+        key_valid = np.arange(self.capacity) < self.tokens_written
+        out = self._call(ids, image, image_tokens, positions, ring, key_valid)
+        self.tokens_written += length
         return out, np.nonzero(image)[0], length
