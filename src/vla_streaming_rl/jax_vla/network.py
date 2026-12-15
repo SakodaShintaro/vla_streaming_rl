@@ -297,7 +297,6 @@ class JaxVLANetwork:
             vla.image_layer_stop,
             lora_start,
             vla.stream_window_steps,
-            vla.fresh_window_steps,
             vla.max_step_tokens,
             vla.max_prompt_tokens,
         )

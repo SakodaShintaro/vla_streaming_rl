@@ -7,8 +7,6 @@
 - lora: LoRA 付きの GDN の層の出力と RTRL の感度を LoRAGDNLayer と比べる
 
     uv run python scripts/check_jax_vla.py --part encoder --steps 24 --window 4 --overrides
-    uv run python scripts/check_jax_vla.py --part encoder --steps 24 --window 4 \
-        --overrides vla.fresh_window_steps=3
     uv run python scripts/check_jax_vla.py --part heads --steps 0 --window 0 \
         --overrides policy_head=tanh value_head=hyperspherical value_head.num_bins=51
 """
@@ -92,7 +90,6 @@ def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
         image_layer_stop=cfg.vla.image_layer_stop,
         lora_start=None,
         stream_window_steps=cfg.vla.stream_window_steps,
-        fresh_window_steps=cfg.vla.fresh_window_steps,
         max_step_tokens=cfg.vla.max_step_tokens,
         max_prompt_tokens=cfg.vla.max_prompt_tokens,
     )
