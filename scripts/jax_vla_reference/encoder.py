@@ -95,7 +95,6 @@ class ReferenceEncoder(nn.Module):
         self.device = device
         self.vlm, self.processor = load_model(
             model_id=vla_config.model_id,
-            load_in_4bit=vla_config.load_in_4bit,
             device=torch.device(device),
         )
         self.vlm.eval().requires_grad_(False)

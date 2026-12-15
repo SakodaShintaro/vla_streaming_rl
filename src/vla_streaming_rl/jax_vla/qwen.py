@@ -48,40 +48,9 @@ def load_preprocessor_config(model_id: str) -> dict:
         return json.load(f)
 
 
-def load_dequantized_4bit(model_id: str) -> dict[str, np.ndarray]:
-    """transformers が bitsandbytes の NF4（二重量子化つき）で 4 ビットにする線形写像の重みを、順伝播で
-    使われる値に戻したもの（state_dict の名前 -> fp32 の配列。値は bf16 で表せる）。
-
-    bitsandbytes の線形写像は、順伝播のたびに 4 ビットの重みを bf16 に戻してから普通の行列積をする。
-    ここではその戻した値を先に作っておくので、計算は 4 ビットで読んだ PyTorch のモデルと同じになる。
-    メモリは 4 ビットにしたぶん減らない。どの層が量子化されるかは transformers に任せる。"""
-    import bitsandbytes
-    import torch
-
-    from vla_streaming_rl.vlm_backbone import load_model
-
-    model, _ = load_model(model_id=model_id, load_in_4bit=True, device=torch.device("cuda"))
-    weights = {
-        f"{name}.weight": bitsandbytes.functional.dequantize_4bit(
-            module.weight.data, module.weight.quant_state
-        )
-        .float()
-        .cpu()
-        .numpy()
-        for name, module in model.named_modules()
-        if isinstance(module, bitsandbytes.nn.Linear4bit)
-    }
-    del model
-    torch.cuda.empty_cache()
-    return weights
-
-
-def load_weights(model_id: str, num_text_layers: int, load_in_4bit: bool) -> dict:
+def load_weights(model_id: str, num_text_layers: int) -> dict:
     """ビジョンタワーと言語モデルの 0 .. num_text_layers - 1 層の凍結した重み。行列はチェックポイントの
-    bf16 のまま、ノルムや減衰などの小さいベクトルは fp32 で持つ。``load_in_4bit`` なら、線形写像の重みを
-    4 ビットに量子化して戻した値にする。"""
-    quantized = load_dequantized_4bit(model_id) if load_in_4bit else {}
-    used = set()
+    bf16 のまま、ノルムや減衰などの小さいベクトルは fp32 で持つ。"""
     path = snapshot_download(model_id, allow_patterns=["*.json", "*.safetensors"])
     files = sorted(glob.glob(f"{path}/*.safetensors"))
     assert len(files) == 1, files
@@ -89,9 +58,6 @@ def load_weights(model_id: str, num_text_layers: int, load_in_4bit: bool) -> dic
     with safe_open(files[0], "flax") as s:
 
         def raw(key: str) -> jax.Array:
-            if key in quantized:
-                used.add(key)
-                return jnp.asarray(quantized[key], dtype=jnp.bfloat16)
             return s.get_tensor(key)
 
         def f32(key: str) -> jax.Array:
@@ -165,11 +131,6 @@ def load_weights(model_id: str, num_text_layers: int, load_in_4bit: bool) -> dic
                 d["qn"] = f32(p + "self_attn.q_norm.weight")
                 d["kn"] = f32(p + "self_attn.k_norm.weight")
             text["layers"].append(d)
-    if load_in_4bit:
-        # ビジョンタワーと言語モデルの線形写像が、量子化した値に置き換わっていること
-        expected = {v + "blocks.0.attn.qkv.weight", t + "layers.0.mlp.gate_proj.weight"}
-        assert expected <= used, sorted(expected - used)
-        print(f"Replaced {len(used)} linear weights with their 4-bit quantized values")
     return out
 
 

@@ -78,30 +78,13 @@ def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
     )
     # bf16 どうしの差は丸めで大きくなるので、fp32 の PyTorch 版を参照にして、PyTorch（bf16）と
     # JAX（bf16）の参照からの外れ方を比べる
-    # 4 ビットのモデルは fp32 にできないので、量子化なしで読んだ fp32 のモデルの線形写像の重みを、4 ビットの
-    # モデルが順伝播で使う値（量子化して戻した値）に置き換えたものを参照にする
     torch_encoder32 = ReferenceEncoder(
         image_shapes=shapes,
         action_dim=env.action_space.shape[0],
-        vla_config=OmegaConf.merge(cfg.vla, {"load_in_4bit": False}),
+        vla_config=cfg.vla,
         device="cuda",
     )
     torch_encoder32.vlm.float()
-    if cfg.vla.load_in_4bit:
-        import bitsandbytes
-
-        modules32 = dict(torch_encoder32.vlm.named_modules())
-        replaced = 0
-        for name, module in torch_encoder.vlm.named_modules():
-            if isinstance(module, bitsandbytes.nn.Linear4bit):
-                weight = bitsandbytes.functional.dequantize_4bit(
-                    module.weight.data, module.weight.quant_state
-                ).float()
-                change = (weight - modules32[name].weight).norm() / modules32[name].weight.norm()
-                assert change > 1e-3, (name, change.item())
-                modules32[name].weight.data.copy_(weight)
-                replaced += 1
-        print(f"replaced {replaced} linear weights with their 4-bit values")
     jax_encoder = StreamEncoder(
         model_id=cfg.vla.model_id,
         image_shapes=shapes,
@@ -112,7 +95,6 @@ def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
         fresh_window_steps=cfg.vla.fresh_window_steps,
         max_step_tokens=cfg.vla.max_step_tokens,
         max_prompt_tokens=cfg.vla.max_prompt_tokens,
-        load_in_4bit=cfg.vla.load_in_4bit,
     )
     instruction = "Drive the red car along the gray road."
     # 前処理とトークン列が同じか
@@ -668,7 +650,7 @@ def check_lora(steps: int) -> None:
     torch.set_float32_matmul_precision("highest")
     jax.config.update("jax_default_matmul_precision", "highest")
     cfg = compose_config(["agent=vla", "env=car_racing"])
-    vlm, _ = load_model(model_id=cfg.vla.model_id, load_in_4bit=False, device=torch.device("cuda"))
+    vlm, _ = load_model(model_id=cfg.vla.model_id, device=torch.device("cuda"))
     index = 20
     hf_layer = vlm.model.language_model.layers[index]
     rank, alpha = cfg.vla.gdn_lora_rank, cfg.vla.gdn_lora_alpha

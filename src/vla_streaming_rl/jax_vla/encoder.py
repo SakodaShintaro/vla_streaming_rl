@@ -54,7 +54,6 @@ class StreamEncoder:
     ``fresh_window_steps`` が 1 以上なら流れを積まず、毎ステップ、指示の文と直近 ``fresh_window_steps``
     ステップ分の文と画像を、空の状態から 1 回の順伝播で読み直す。GDN の層の再帰状態も持ち越さないので、
     VLM が見る履歴はこのステップ数で打ち切られる（``stream_window_steps`` は使わない）。
-    ``load_in_4bit`` なら、線形写像の重みを 4 ビットに量子化して戻した値で読む。
     """
 
     def __init__(
@@ -68,7 +67,6 @@ class StreamEncoder:
         fresh_window_steps: int,
         max_step_tokens: int,
         max_prompt_tokens: int,
-        load_in_4bit: bool,
     ) -> None:
         config = qwen.load_config(model_id)
         self.text_config = config["text_config"]
@@ -83,7 +81,7 @@ class StreamEncoder:
         self.lora_start = lora_start
         # 読む凍結した層の数。重みは LoRA 付きの層の元の重みにも使うので、ヘッドが読む層の手前まで読み込む
         self.num_layers = lora_start if lora_start is not None else image_layer_stop - 1
-        self.weights = qwen.load_weights(model_id, image_layer_stop - 1, load_in_4bit)
+        self.weights = qwen.load_weights(model_id, image_layer_stop - 1)
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
         self.image_pad_id = self.tokenizer.convert_tokens_to_ids("<|image_pad|>")
         assert stream_window_steps >= 0, stream_window_steps

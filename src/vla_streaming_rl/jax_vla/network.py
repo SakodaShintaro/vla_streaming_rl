@@ -300,7 +300,6 @@ class JaxVLANetwork:
             vla.fresh_window_steps,
             vla.max_step_tokens,
             vla.max_prompt_tokens,
-            vla.load_in_4bit,
         )
         self.num_positions = self.encoder.num_positions
         self.hidden_size = self.encoder.hidden_size

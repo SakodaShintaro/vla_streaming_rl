@@ -113,7 +113,7 @@ class Lumine2Agent:
         assert idle_thinking_turns >= 1, idle_thinking_turns
         self.idle_thinking_turns = idle_thinking_turns
         self.device = torch.device("cuda")
-        self.vlm, self.processor = load_model(model_id, False, self.device)
+        self.vlm, self.processor = load_model(model_id, self.device)
         self.vlm.eval().requires_grad_(False)
         self.result_screen = result_screen
         self.life_game = life_game

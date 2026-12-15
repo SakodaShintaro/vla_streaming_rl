@@ -21,7 +21,6 @@ dependencies = [
     "peft",
     "sentencepiece",
     "qwen-vl-utils",
-    "bitsandbytes",
     "flash-linear-attention",
     "pytesseract",
     "pyautogui",

@@ -1,30 +1,14 @@
 # SPDX-License-Identifier: MIT
 import torch
 from torch import nn
-from transformers import (
-    AutoModelForImageTextToText,
-    AutoProcessor,
-    BitsAndBytesConfig,
-)
+from transformers import AutoModelForImageTextToText, AutoProcessor
 
 
-def load_model(
-    model_id: str, load_in_4bit: bool, device: torch.device
-) -> tuple[nn.Module, AutoProcessor]:
+def load_model(model_id: str, device: torch.device) -> tuple[nn.Module, AutoProcessor]:
     """Load Qwen3.5 model and processor."""
-
-    bnb_config = None
-    if load_in_4bit:
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
-        )
 
     model = AutoModelForImageTextToText.from_pretrained(
         model_id,
-        quantization_config=bnb_config,
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
         device_map=device,
