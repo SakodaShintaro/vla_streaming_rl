@@ -200,6 +200,7 @@ def head_terms(
     key: jax.Array,
     features: jax.Array,
     state: jax.Array,
+    prediction_state: jax.Array,
     next_state: jax.Array,
     action: jax.Array,
     reward: jax.Array,
@@ -208,7 +209,8 @@ def head_terms(
     cfg: dict,
 ):
     """現在の状態（勾配あり）と次の状態、遷移の行動、報酬と終端 (B, 1)、重要度の重み
-    (B,) からヘッドの損失。損失、記録、TD 誤差 (B,)、進めたヘッドの状態を返す。"""
+    (B,) からヘッドの損失。損失、記録、TD 誤差 (B,)、進めたヘッドの状態を返す。
+    ``prediction_state`` は予測ヘッドが読む現在の状態（値は ``state`` と同じ）。"""
     k_next, k_pred, k_actor = jax.random.split(key, 3)
     next_state = sg(next_state)
     # TD の目標は割引率ごとに、その割引率の方策の次の行動で作る。最後が主の割引率の方策の行動で、
@@ -223,7 +225,7 @@ def head_terms(
         params["prediction"],
         stats["prediction"],
         k_pred,
-        state,
+        prediction_state,
         action,
         next_state,
         next_gamma_actions[:, -1],
@@ -483,29 +485,43 @@ class JaxVLANetwork:
             state, next_state = window_states(
                 enc, batch["obs"], batch["actions"], batch["rewards"], batch["scalar_obs"]
             )
+            prediction_state = state
             action = batch["actions"][:, 1]
             reward = batch["rewards"][:, 1]
             done = batch["dones"][:, 1]
             weights = batch["weights"]
             if streaming is not None:
-                # 前のティックの表現を LoRA まで勾配が届くように読み直し、最新の窓を 1 サンプル足す
+                # 前のティックの表現を LoRA まで勾配が届くように読み直し、最新の窓を 1 サンプル足す。
+                # 予測ヘッドの損失の勾配は LoRA に流さない（予測しやすい表現に寄って状態の尺度が膨らむ）
                 image = lora_image(const, train["lora"], lora_scale, streaming["inputs"])
-                s_obs = jnp.stack([image, streaming["next_obs"].astype(jnp.float32)])[None]
-                s_state, s_next = window_states(
+                stream_obs = jnp.stack([image, streaming["next_obs"].astype(jnp.float32)])[None]
+                stream_state, stream_next_state = window_states(
                     enc,
-                    s_obs,
+                    stream_obs,
                     streaming["actions"][None],
                     streaming["rewards"][None],
                     streaming["scalar_obs"][None],
                 )
-                state = jnp.concatenate([state, s_state])
-                next_state = jnp.concatenate([next_state, s_next])
+                state = jnp.concatenate([state, stream_state])
+                prediction_state = jnp.concatenate([prediction_state, sg(stream_state)])
+                next_state = jnp.concatenate([next_state, stream_next_state])
                 action = jnp.concatenate([action, streaming["actions"][None, 1]])
                 reward = jnp.concatenate([reward, streaming["rewards"][None, 1]])
                 done = jnp.concatenate([done, streaming["dones"][None, 1]])
                 weights = jnp.concatenate([weights, jnp.ones(1)])
             loss, info, td_error, new_stats = head_terms(
-                params, stats, key, features, state, next_state, action, reward, done, weights, cfg
+                params,
+                stats,
+                key,
+                features,
+                state,
+                prediction_state,
+                next_state,
+                action,
+                reward,
+                done,
+                weights,
+                cfg,
             )
             return loss, (info, td_error[: batch["weights"].shape[0]], new_stats)
 
