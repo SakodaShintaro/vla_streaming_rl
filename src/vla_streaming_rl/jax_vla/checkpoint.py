@@ -14,11 +14,12 @@ import numpy as np
 
 from vla_streaming_rl.jax_vla.off_policy_agent import OffPolicyAgent
 from vla_streaming_rl.jax_vla.off_policy_network import OffPolicyNetwork
-from vla_streaming_rl.jax_vla.streaming_ac_agent import StreamingACAgent
 from vla_streaming_rl.jax_vla.streaming_ac_network import StreamingACNetwork
+from vla_streaming_rl.jax_vla.streaming_agent import StreamingAgent
+from vla_streaming_rl.jax_vla.streaming_pathwise_network import StreamingPathwiseNetwork
 
-Network = OffPolicyNetwork | StreamingACNetwork
-Agent = OffPolicyAgent | StreamingACAgent
+Network = OffPolicyNetwork | StreamingACNetwork | StreamingPathwiseNetwork
+Agent = OffPolicyAgent | StreamingAgent
 
 
 def _weights(network: Network) -> dict:

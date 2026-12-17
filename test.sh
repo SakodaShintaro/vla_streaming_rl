@@ -12,3 +12,5 @@ uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR}
 # 最新の遷移だけから学ぶエージェント
 uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR} agent=streaming_ac
 uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR} agent=streaming_ac env=animalai vla.use_lora_gdn=true
+uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR} agent=streaming_pathwise
+uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR} agent=streaming_pathwise vla.use_lora_gdn=true
