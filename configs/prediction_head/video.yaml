@@ -1,0 +1,26 @@
+kind: video
+# π1 の動画予測の補助の損失（3.3 節）にならい、次のステップの画像を凍結した VAE の潜在にして、状態と
+# 遷移の行動から生成する。生成は π1 の flow matching の代わりに MeanFlow（1 ステップでも生成できる）。
+# VAE は 1 枚ずつ潜在にする TAESD（空間を 1/8、4 チャネル）。
+# 時間方向に圧縮する動画の VAE（Wan など）は 1 ステップ先の予測に合わないので使わない
+vae_model_id: madebyollin/taesd
+# 潜在をトークンに分けるパッチの辺。256px の画像は 32x32 の潜在なので 2 で 16x16 のトークン
+patch: 2
+# 状態をトークンに分ける幅。エンコーダの token_dim と同じにする
+token_dim: 64
+# 速度を出す Transformer の幅、ブロックの数、注意のヘッドの数
+width: 256
+block_num: 4
+heads: 4
+# 時刻 t（1 がノイズ）は logit-normal(time_mu, time_sigma)。π1 にならいノイズの側に強く寄せる
+# （1.5 で t の中央値は約 0.82）。区間の終わり r は [0, t] から一様に引く
+time_mu: 1.5
+time_sigma: 1.0
+# 誤差の大きさで割る重み 1 / (誤差 + adaptive_c)
+adaptive_c: 0.01
+loss_weight: 1.0
+# 純粋なノイズから 1 ステップで生成した次の画像の潜在の誤差を標準化した内発報酬の重み。TD の目標の報酬に足す
+intrinsic_reward_weight: 0.0
+# 描画のパネルに出す予測の画像を生成するステップの数。t = 1 から 0 までを等間隔の区間に分け、区間ごとに
+# 平均の速度で進む。1 なら学習の記録の seq_video_sample_error と同じ 1 ステップの生成
+sample_steps: 1

@@ -567,7 +567,10 @@ def check_heads(overrides: list[str]) -> None:
             key,
             features,
             state,
+            state,
             to_jax(next_state_t),
+            # 基準の PyTorch のヘッドに video はないので、窓の画像の潜在は幅 0
+            jnp.zeros((B, 2, 0)),
             to_jax(action_t),
             to_jax(reward_t),
             to_jax(done_t),

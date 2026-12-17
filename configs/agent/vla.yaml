@@ -2,7 +2,7 @@
 defaults:
   - /policy_head: meanflow
   - /value_head: mlp  # [mlp, hyperspherical]
-  - /prediction_head: meanflow  # [meanflow, latent_td]
+  - /prediction_head: video  # [meanflow, latent_td, video]
   - _self_
 
 # この設定のエージェント（build.py が組み立てるネットワークとエージェントを選ぶ）

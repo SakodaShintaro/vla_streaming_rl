@@ -20,13 +20,14 @@ from omegaconf import DictConfig
 
 from vla_streaming_rl.jax_vla import heads, lora_gdn, nn, qwen
 from vla_streaming_rl.jax_vla.encoder import StreamEncoder
+from vla_streaming_rl.jax_vla.taesd import TAESD
 from vla_streaming_rl.scalar_obs import STATE_SCALAR_INDICES
 
 sg = jax.lax.stop_gradient
 
 POLICY_KINDS = ("meanflow", "tanh")
 VALUE_KINDS = ("mlp", "hyperspherical")
-PREDICTION_KINDS = ("meanflow", "latent_td")
+PREDICTION_KINDS = ("meanflow", "latent_td", "video")
 # 状態のパラメータの分け方。actor の最適化器が持つものと、critic（価値ヘッド）の最適化器が持つもの
 ACTOR_KEYS = ("encoder", "policy", "prediction")
 CRITIC_KEYS = ("value",)
@@ -122,6 +123,25 @@ def prediction_config(prediction: DictConfig, token_dim: int) -> dict:
                 "idm_loss_weight": float(prediction.idm_loss_weight),
             }
         )
+    elif kind == "video":
+        assert prediction.token_dim == token_dim, (prediction.token_dim, token_dim)
+        assert prediction.patch >= 1, prediction.patch
+        assert prediction.sample_steps >= 1, prediction.sample_steps
+        cfg.update(
+            {
+                "video_vae_model_id": prediction.vae_model_id,
+                "video_patch": prediction.patch,
+                "video_sample_steps": prediction.sample_steps,
+                "pred_token_dim": prediction.token_dim,
+                "pred_width": prediction.width,
+                "pred_block_num": prediction.block_num,
+                "pred_heads": prediction.heads,
+                "time_mu": float(prediction.time_mu),
+                "time_sigma": float(prediction.time_sigma),
+                "adaptive_c": float(prediction.adaptive_c),
+                "pred_loss_weight": float(prediction.loss_weight),
+            }
+        )
     else:
         assert False, kind
     return cfg
@@ -202,15 +222,16 @@ def head_terms(
     state: jax.Array,
     prediction_state: jax.Array,
     next_state: jax.Array,
+    video: jax.Array,
     action: jax.Array,
     reward: jax.Array,
     done: jax.Array,
     weights: jax.Array,
     cfg: dict,
 ):
-    """現在の状態（勾配あり）と次の状態、遷移の行動、報酬と終端 (B, 1)、重要度の重み
-    (B,) からヘッドの損失。損失、記録、TD 誤差 (B,)、進めたヘッドの状態を返す。
-    ``prediction_state`` は予測ヘッドが読む現在の状態（値は ``state`` と同じ）。"""
+    """現在の状態（勾配あり）と次の状態、窓の画像の VAE の潜在 (B, 2, ...)（予測ヘッドが video でなければ
+    幅 0）、遷移の行動、報酬と終端 (B, 1)、重要度の重み (B,) からヘッドの損失。損失、記録、TD 誤差 (B,)、
+    進めたヘッドの状態を返す。``prediction_state`` は予測ヘッドが読む現在の状態（値は ``state`` と同じ）。"""
     k_next, k_pred, k_actor = jax.random.split(key, 3)
     next_state = sg(next_state)
     # TD の目標は割引率ごとに、その割引率の方策の次の行動で作る。最後が主の割引率の方策の行動で、
@@ -229,6 +250,7 @@ def head_terms(
         action,
         next_state,
         next_gamma_actions[:, -1],
+        video,
         cfg,
     )
     # 内発報酬は遷移の報酬に足す。TD の目標にだけ入り、観測の文には入らない
@@ -300,6 +322,13 @@ class JaxVLANetwork:
             lora_start,
             vla.stream_window_tokens,
         )
+        # 動画予測の目標を作る凍結した VAE（予測ヘッドが video のときだけ）
+        self.video_vae: TAESD | None = None
+        if cfg["prediction_kind"] == "video":
+            self.video_vae = TAESD(
+                cfg["video_vae_model_id"], [tuple(shape) for shape in image_shapes]
+            )
+            cfg["video_latent_shape"] = self.video_vae.latent_shape
         self.num_positions = self.encoder.num_positions
         self.hidden_size = self.encoder.hidden_size
         tokens_num = self.num_positions + action_dim + 1 + len(STATE_SCALAR_INDICES)
@@ -347,12 +376,46 @@ class JaxVLANetwork:
         self.latest_inputs: dict | None = None
 
         self._infer = jax.jit(lambda *inputs: self._infer_impl(cfg, *inputs))
+        self._predict_video = jax.jit(self._predict_video_impl)
         self._lora_represent = jax.jit(self._lora_represent_impl)
 
     # ------------------------------------------------------------ 表現
 
     def representation_shape(self) -> tuple[int, int]:
         return (self.num_positions, self.hidden_size)
+
+    def video_latent_shape(self) -> tuple[int, ...]:
+        """リプレイバッファに積む画像の VAE の潜在の形。VAE を使わないなら幅 0。"""
+        if self.video_vae is None:
+            return (0,)
+        return self.video_vae.latent_shape
+
+    def encode_video(self, images: list[np.ndarray]) -> jax.Array:
+        """観測の画像 (3, H, W) の並びの VAE の潜在 (n, C, h, w)。VAE を使わないなら幅 0 の配列。"""
+        if self.video_vae is None:
+            return jnp.zeros((0,))
+        return self.video_vae.encode(np.stack(images))
+
+    def _predict_video_impl(self, params, prediction_stats, decoder_weights, key, state, action):
+        latent = heads.video_generate(
+            params["prediction"], prediction_stats, key, state[None], action[None], self.cfg
+        )
+        return self.video_vae.decode_fn(decoder_weights, latent[0])
+
+    def predict_video(self, state: jax.Array, action: np.ndarray) -> np.ndarray:
+        """ヘッドが読んだ状態 (state_dim,) と選んだ行動（[-1, 1] に正規化したもの）(A,) から予測した、次の
+        ステップの観測の画像 (n, 3, H, W)（[0, 1]）。予測ヘッドが video のときだけ使える。"""
+        assert self.video_vae is not None
+        self.key, key = jax.random.split(self.key)
+        images = self._predict_video(
+            self.params,
+            self.stats["prediction"],
+            self.video_vae.decoder_weights,
+            key,
+            state,
+            jnp.asarray(action, dtype=jnp.float32),
+        )
+        return np.asarray(images)
 
     def _reset_gdn(self) -> None:
         self.gdn_states = [lora_gdn.init_state(base) for base in self.const["bases"]]
@@ -486,6 +549,7 @@ class JaxVLANetwork:
                 enc, batch["obs"], batch["actions"], batch["rewards"], batch["scalar_obs"]
             )
             prediction_state = state
+            video = batch["video"]
             action = batch["actions"][:, 1]
             reward = batch["rewards"][:, 1]
             done = batch["dones"][:, 1]
@@ -505,6 +569,7 @@ class JaxVLANetwork:
                 state = jnp.concatenate([state, stream_state])
                 prediction_state = jnp.concatenate([prediction_state, sg(stream_state)])
                 next_state = jnp.concatenate([next_state, stream_next_state])
+                video = jnp.concatenate([video, streaming["video"][None]])
                 action = jnp.concatenate([action, streaming["actions"][None, 1]])
                 reward = jnp.concatenate([reward, streaming["rewards"][None, 1]])
                 done = jnp.concatenate([done, streaming["dones"][None, 1]])
@@ -517,6 +582,7 @@ class JaxVLANetwork:
                 state,
                 prediction_state,
                 next_state,
+                video,
                 action,
                 reward,
                 done,

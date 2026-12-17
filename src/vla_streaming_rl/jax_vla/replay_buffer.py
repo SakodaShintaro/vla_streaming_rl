@@ -3,7 +3,7 @@
 
 行の持ち方（行 t には、時刻 t に行動を選ぶ直前に見えるもの: 時刻 t の観測・報酬・終端と、時刻 t - 1 に選んだ
 行動）、窓の引き方（Prioritized Experience Replay の proportional 版）、引いてよい窓の条件を決める。
-観測の表現は bf16 で持つ。
+観測の表現と、動画予測の目標にする画像の VAE の潜在は bf16 で持つ（VAE を使わないなら潜在は幅 0）。
 """
 
 import ml_dtypes
@@ -18,6 +18,7 @@ class ReplayBuffer:
         size: int,
         seq_len: int,
         obs_shape: tuple[int, ...],
+        video_shape: tuple[int, ...],
         action_shape: tuple[int, ...],
         priority_alpha: float,
         priority_beta: float,
@@ -31,6 +32,7 @@ class ReplayBuffer:
         self.priority_beta = priority_beta
         self.priority_epsilon = priority_epsilon
         self.observations = np.zeros((size, *obs_shape), dtype=ml_dtypes.bfloat16)
+        self.video = np.zeros((size, *video_shape), dtype=ml_dtypes.bfloat16)
         self.rewards = np.zeros((size, 1), dtype=np.float32)
         self.dones = np.zeros((size, 1), dtype=np.float32)
         self.actions = np.zeros((size, *action_shape), dtype=np.float32)
@@ -43,9 +45,16 @@ class ReplayBuffer:
         return self.size if self.full else self.idx
 
     def add(
-        self, obs: np.ndarray, reward: float, done: bool, action: np.ndarray, scalar_obs: np.ndarray
+        self,
+        obs: np.ndarray,
+        video: np.ndarray,
+        reward: float,
+        done: bool,
+        action: np.ndarray,
+        scalar_obs: np.ndarray,
     ) -> None:
         self.observations[self.idx] = obs
+        self.video[self.idx] = video
         self.rewards[self.idx] = reward
         self.dones[self.idx] = done
         self.actions[self.idx] = action
@@ -56,6 +65,7 @@ class ReplayBuffer:
     def _gather(self, indices: np.ndarray, weights: np.ndarray) -> dict:
         return {
             "obs": self.observations[indices],
+            "video": self.video[indices],
             "rewards": self.rewards[indices],
             "dones": self.dones[indices],
             "actions": self.actions[indices],

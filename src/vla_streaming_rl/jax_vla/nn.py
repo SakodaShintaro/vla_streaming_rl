@@ -82,6 +82,22 @@ def attention(q: jax.Array, k: jax.Array, v: jax.Array, heads: int) -> jax.Array
     return out.reshape(shape)
 
 
+def masked_attention(
+    q: jax.Array, k: jax.Array, v: jax.Array, heads: int, mask: jax.Array
+) -> jax.Array:
+    """``attention`` に、読んでよいところを True にしたマスク (T_q, T_k) を掛けたもの。"""
+    shape = q.shape
+    head_dim = shape[-1] // heads
+
+    def split(x):
+        return x.reshape(*x.shape[:-1], heads, head_dim)
+
+    scores = jnp.einsum("...qhd,...khd->...hqk", split(q), split(k)) * head_dim**-0.5
+    scores = jnp.where(mask, scores, -jnp.inf)
+    out = jnp.einsum("...hqk,...khd->...qhd", jax.nn.softmax(scores, -1), split(v))
+    return out.reshape(shape)
+
+
 # ---------------------------------------------------------------- SimbaBlock
 
 
@@ -147,6 +163,15 @@ def timm_block(p: dict, x: jax.Array, heads: int) -> jax.Array:
     h = affine_layer_norm(p["norm1"], x, 1e-6)
     q, k, v = jnp.split(matmul(p["qkv"], h), 3, axis=-1)
     x = x + linear(p["proj"], attention(q, k, v, heads))
+    h = affine_layer_norm(p["norm2"], x, 1e-6)
+    return x + linear(p["fc2"], gelu(linear(p["fc1"], h)))
+
+
+def masked_timm_block(p: dict, x: jax.Array, heads: int, mask: jax.Array) -> jax.Array:
+    """``timm_block`` の注意にマスク (T, T) を掛けたもの。"""
+    h = affine_layer_norm(p["norm1"], x, 1e-6)
+    q, k, v = jnp.split(matmul(p["qkv"], h), 3, axis=-1)
+    x = x + linear(p["proj"], masked_attention(q, k, v, heads, mask))
     h = affine_layer_norm(p["norm2"], x, 1e-6)
     return x + linear(p["fc2"], gelu(linear(p["fc1"], h)))
 

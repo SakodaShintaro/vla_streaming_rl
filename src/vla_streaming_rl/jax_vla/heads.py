@@ -5,7 +5,8 @@
 - 方策: MeanFlow の 1 ステップの方策（meanflow）と、tanh でつぶしたガウス分布の方策（tanh）。
 - 行動価値: 状態と行動をつないで MLP に通すもの（mlp）と、SimbaV2 の超球面上のもの（hyperspherical）。
   ``num_bins`` が 2 以上なら HL-Gauss の分布の critic。
-- 予測: 次の状態を MeanFlow で生成するもの（meanflow）と、TD-JEPA（latent_td）。
+- 予測: 次の状態を MeanFlow で生成するもの（meanflow）と、TD-JEPA（latent_td）と、次の画像の凍結した
+  VAE の潜在を MeanFlow で生成するもの（video、π1 の動画予測の補助の損失）。
 
 乱数は明示的な鍵で引く。勾配では学習しないが学習中に変わるもの（指数移動平均の統計、温度、分布の critic の
 値の範囲、入力の正規化の統計、目標の予測器）は、パラメータとは別の ``stats`` で持つ。
@@ -838,6 +839,201 @@ def latent_td_loss(
     return loss, info, intrinsic, new_stats
 
 
+# ---------------------------------------------------------------- 次の画像の潜在の生成（動画予測）
+#
+# π1 の動画予測の補助の損失（3.3 節）にならう。凍結した VAE（TAESD）で次のステップの画像を潜在にし、
+# 状態のトークンと遷移の行動のトークンを読む Transformer が、その潜在を条件つきで生成する。生成は π1 の
+# flow matching の代わりに MeanFlow にし（予測ヘッドの meanflow と同じ形）、区間の平均の速度 u で
+# 1 ステップでもノイズから潜在まで進めるようにする。注意は非対称にし、ノイズを混ぜた潜在のトークンは状態と
+# 行動のトークンを読むが、その逆は読まない。時刻 t はノイズの側に強く寄せて引き、ほぼきれいな画像を磨くの
+# ではなく、観測と行動から場面の動きを予測させる。区間の終わり r は [0, t] から一様に引き、ノイズから
+# きれいな潜在まで飛ぶ長い区間も学ばせる。勾配は状態を通ってエンコーダの学習する部分に届き、表現に密な
+# 教師を与える。
+
+VIDEO_EMA_RATE = 0.01
+
+
+def video_tokens_num(cfg: dict) -> tuple[int, int]:
+    """潜在のトークンの数と、トークンの幅（チャネル * パッチの面積）。"""
+    num_images, channels, height, width = cfg["video_latent_shape"]
+    patch = cfg["video_patch"]
+    assert height % patch == 0 and width % patch == 0, (cfg["video_latent_shape"], patch)
+    return num_images * (height // patch) * (width // patch), channels * patch * patch
+
+
+def patchify(latent: jax.Array, patch: int) -> jax.Array:
+    """潜在 (B, n, C, h, w) を、パッチごとのトークン (B, n * h/p * w/p, C * p * p) にする。"""
+    B, n, C, h, w = latent.shape
+    x = latent.reshape(B, n, C, h // patch, patch, w // patch, patch)
+    x = x.transpose(0, 1, 3, 5, 2, 4, 6)
+    return x.reshape(B, n * (h // patch) * (w // patch), C * patch * patch)
+
+
+def unpatchify(tokens: jax.Array, latent_shape: tuple[int, ...], patch: int) -> jax.Array:
+    """``patchify`` の逆。トークン (B, m, C * p * p) を潜在 (B, n, C, h, w) に戻す。"""
+    n, C, h, w = latent_shape
+    B = tokens.shape[0]
+    x = tokens.reshape(B, n, h // patch, w // patch, C, patch, patch)
+    x = x.transpose(0, 1, 4, 2, 5, 3, 6)
+    return x.reshape(B, n, C, h, w)
+
+
+def init_video(key: jax.Array, state_dim: int, action_dim: int, cfg: dict) -> tuple[dict, dict]:
+    """パラメータと、標準化に使う指数移動平均の統計。"""
+    token_dim, width = cfg["pred_token_dim"], cfg["pred_width"]
+    state_tokens = state_dim // token_dim
+    latent_tokens, patch_dim = video_tokens_num(cfg)
+    keys = jax.random.split(key, 5 + cfg["pred_block_num"])
+    params = {
+        "state_in": nn.init_linear(keys[0], token_dim, width),
+        "state_position": jnp.zeros((state_tokens, width)),
+        "action_in": nn.init_linear(keys[1], action_dim, width),
+        "latent_in": nn.init_linear(keys[2], patch_dim, width),
+        "latent_position": jnp.zeros((latent_tokens, width)),
+        # 時刻 t と区間の長さ t - r の特徴
+        "time1": nn.init_linear(keys[3], 2 * width, width),
+        "time2": nn.init_linear(keys[4], width, width),
+        "blocks": [nn.init_timm_block(k, width) for k in keys[5:]],
+        "norm": nn.init_layer_norm(width),
+        "out_u": nn.init_zero_linear(width, patch_dim),
+        "out_v": nn.init_zero_linear(width, patch_dim),
+    }
+    stats = {
+        "latent_mean": jnp.zeros((latent_tokens, patch_dim)),
+        "latent_var": jnp.ones((latent_tokens, patch_dim)),
+        "error_mean": jnp.zeros(()),
+        "error_var": jnp.ones(()),
+    }
+    return params, stats
+
+
+def video_velocities(
+    p: dict,
+    state: jax.Array,
+    action: jax.Array,
+    noisy: jax.Array,
+    t: jax.Array,
+    r: jax.Array,
+    cfg: dict,
+) -> tuple[jax.Array, jax.Array]:
+    """状態のトークン (B, n, token_dim)、遷移の行動 (B, A)、ノイズを混ぜた潜在のトークン (B, m, patch_dim)、
+    時刻 t, r (B,) から、潜在のトークンの区間 [r, t] の平均の速度 u と、t での瞬間の速度 v
+    （どちらも (B, m, patch_dim)）。"""
+    width = cfg["pred_width"]
+    n, m = state.shape[1], noisy.shape[1]
+    time = jnp.concatenate([time_features(t, width), time_features(t - r, width)], -1)
+    time = nn.linear(p["time2"], jax.nn.silu(nn.linear(p["time1"], time)))
+    x = jnp.concatenate(
+        [
+            nn.linear(p["state_in"], state) + p["state_position"],
+            nn.linear(p["action_in"], action)[:, None],
+            nn.linear(p["latent_in"], noisy) + p["latent_position"] + time[:, None],
+        ],
+        1,
+    )
+    # 状態と行動のトークン（文脈）は文脈だけを読み、潜在のトークンはすべてを読む
+    context = n + 1
+    is_context = jnp.arange(context + m) < context
+    mask = ~(is_context[:, None] & ~is_context[None, :])
+    for block in p["blocks"]:
+        x = nn.masked_timm_block(block, x, cfg["pred_heads"], mask)
+    hidden = nn.affine_layer_norm(p["norm"], x[:, context:], 1e-5)
+    return nn.linear(p["out_u"], hidden), nn.linear(p["out_v"], hidden)
+
+
+def video_generate(
+    p: dict, stats: dict, key: jax.Array, state: jax.Array, action: jax.Array, cfg: dict
+) -> jax.Array:
+    """状態 (B, state_dim) と遷移の行動 (B, A) から、次のステップの画像の潜在 (B, n, C, h, w) を生成する。
+    純粋なノイズ（t = 1）から t = 0 までを ``video_sample_steps`` 個の等間隔の区間に分け、区間ごとに平均の
+    速度で進めて、標準化を戻す。1 回なら学習の記録の seq_video_sample_error と同じ生成。"""
+    B = state.shape[0]
+    tokens = state.reshape(B, -1, cfg["pred_token_dim"])
+    x = jax.random.normal(key, (B, *stats["latent_mean"].shape))
+    steps = cfg["video_sample_steps"]
+    for i in range(steps):
+        t = jnp.full(B, 1.0 - i / steps)
+        r = jnp.full(B, 1.0 - (i + 1) / steps)
+        x = x - video_velocities(p, tokens, action, x, t, r, cfg)[0] / steps
+    latent = x * jnp.sqrt(stats["latent_var"] + 1e-4) + stats["latent_mean"]
+    return unpatchify(latent, cfg["video_latent_shape"], cfg["video_patch"])
+
+
+def video_loss(
+    p: dict,
+    stats: dict,
+    key: jax.Array,
+    state: jax.Array,
+    action: jax.Array,
+    video: jax.Array,
+    cfg: dict,
+):
+    """MeanFlow の損失、記録、遷移ごとの内発報酬 (B,)、進めた統計。``video`` は窓の画像の潜在
+    (B, 2, n, C, h, w) で、1 番目（次のステップ）を生成の目標にする。0 番目（今のステップ）は、そのまま
+    写したときの誤差（生成の誤差の物差し）を記録するのにだけ使う。"""
+    B = state.shape[0]
+    token_dim, patch = cfg["pred_token_dim"], cfg["video_patch"]
+    video = sg(video.astype(jnp.float32))
+    current, target = patchify(video[:, 0], patch), patchify(video[:, 1], patch)
+    latent_mean = lerp(stats["latent_mean"], target.mean(0), VIDEO_EMA_RATE)
+    latent_var = lerp(stats["latent_var"], jnp.mean((target - latent_mean) ** 2, 0), VIDEO_EMA_RATE)
+    scale = jnp.sqrt(latent_var + 1e-4)
+    target = (target - latent_mean) / scale
+    current = (current - latent_mean) / scale
+
+    k_time, k_interval, k_noise, k_start = jax.random.split(key, 4)
+    t = jax.nn.sigmoid(jax.random.normal(k_time, (B,)) * cfg["time_sigma"] + cfg["time_mu"])
+    r = t * jax.random.uniform(k_interval, (B,))
+    noise = jax.random.normal(k_noise, target.shape)
+    level = t[:, None, None]
+    noisy = (1.0 - level) * target + level * noise
+    velocity = noise - target
+    tokens = state.reshape(B, -1, token_dim)
+    # 予測ヘッドの meanflow と同じく、du/dt は流れに沿った微分を今の瞬間の速度 v の向きで取る
+    frozen_tokens, frozen = sg(tokens), sg(p)
+    _, v_now = video_velocities(frozen, frozen_tokens, action, noisy, t, r, cfg)
+    _, dudt = jax.jvp(
+        lambda z_, t_, r_: video_velocities(frozen, frozen_tokens, action, z_, t_, r_, cfg)[0],
+        (noisy, t, r),
+        (v_now, jnp.ones_like(t), jnp.zeros_like(r)),
+    )
+    u, v = video_velocities(p, tokens, action, noisy, t, r, cfg)
+    mean_loss = adaptive_l2(u + (t - r)[:, None, None] * sg(dudt) - velocity, cfg["adaptive_c"])
+    flow_loss = adaptive_l2(v - velocity, cfg["adaptive_c"])
+    loss = cfg["pred_loss_weight"] * (mean_loss + flow_loss).mean()
+
+    # 純粋なノイズから 1 ステップ（区間 [0, 1] の平均の速度）で生成した予測の誤差
+    start = jax.random.normal(k_start, target.shape)
+    ones, zeros = jnp.ones_like(t), jnp.zeros_like(t)
+    generated = start - video_velocities(frozen, frozen_tokens, action, start, ones, zeros, cfg)[0]
+    error = jnp.mean((generated - target) ** 2, (1, 2))
+    copy_error = jnp.mean((current - target) ** 2, (1, 2))
+    intrinsic = (
+        cfg["intrinsic_reward_weight"]
+        * (error - stats["error_mean"])
+        / jnp.sqrt(stats["error_var"] + 1e-8)
+    )
+    error_mean = lerp(stats["error_mean"], error.mean(), VIDEO_EMA_RATE)
+    error_var = lerp(stats["error_var"], jnp.mean((error - error_mean) ** 2), VIDEO_EMA_RATE)
+    info = {
+        "seq_loss": loss,
+        "seq_video_mean_flow_loss": mean_loss.mean(),
+        "seq_video_flow_loss": flow_loss.mean(),
+        "seq_video_velocity_error": jnp.mean((sg(v) - velocity) ** 2),
+        "seq_video_time": t.mean(),
+        "seq_video_sample_error": error.mean(),
+        "seq_video_copy_error": copy_error.mean(),
+        "intrinsic_reward": intrinsic.mean(),
+    }
+    new_stats = {
+        "latent_mean": latent_mean,
+        "latent_var": latent_var,
+        "error_mean": error_mean,
+        "error_var": error_var,
+    }
+    return loss, info, sg(intrinsic), new_stats
+
+
 # ---------------------------------------------------------------- 予測ヘッドの切り替え
 
 
@@ -848,6 +1044,8 @@ def init_prediction(
         return init_meanflow(key, state_dim, action_dim, cfg)
     elif cfg["prediction_kind"] == "latent_td":
         return init_latent_td(key, state_dim, action_dim, cfg)
+    elif cfg["prediction_kind"] == "video":
+        return init_video(key, state_dim, action_dim, cfg)
     else:
         assert False, cfg["prediction_kind"]
 
@@ -860,12 +1058,16 @@ def prediction_loss(
     action: jax.Array,
     next_state: jax.Array,
     next_action: jax.Array,
+    video: jax.Array,
     cfg: dict,
 ):
-    """予測ヘッドの損失、記録、遷移ごとの内発報酬 (B,)、進めた状態。"""
+    """予測ヘッドの損失、記録、遷移ごとの内発報酬 (B,)、進めた状態。``video`` は窓の画像の潜在
+    (B, 2, ...) で、予測ヘッドが video のときだけ読む（ほかでは幅 0 の配列）。"""
     if cfg["prediction_kind"] == "meanflow":
         return meanflow_loss(p, stats, key, state, action, next_state, cfg)
     elif cfg["prediction_kind"] == "latent_td":
         return latent_td_loss(p, stats, state, action, next_state, next_action, cfg)
+    elif cfg["prediction_kind"] == "video":
+        return video_loss(p, stats, key, state, action, video, cfg)
     else:
         assert False, cfg["prediction_kind"]

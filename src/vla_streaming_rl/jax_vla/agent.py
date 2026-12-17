@@ -95,6 +95,7 @@ class JaxVLAAgent:
             size=buffer_size,
             seq_len=self.window_len,
             obs_shape=network.representation_shape(),
+            video_shape=network.video_latent_shape(),
             action_shape=action_space.shape,
             priority_alpha=priority_alpha,
             priority_beta=priority_beta,
@@ -106,6 +107,10 @@ class JaxVLAAgent:
         # 最新のティックの表現（バッファに積んだのと同じ bf16 のもの）
         self.latest_image: jax.Array | None = None
         self.last_features: jax.Array | None = None
+        # 予測ヘッドが video なら、前のティックに状態と選んだ行動から予測した今のティックの観測の画像を
+        # パネルに出す（1 ティック遅れで、同じ時刻の観測と並べて見比べられる）
+        self.show_video_prediction = network.video_vae is not None
+        self.predicted_images: np.ndarray | None = None
 
     def step(
         self,
@@ -160,6 +165,7 @@ class JaxVLAAgent:
     def _batch(self, data: dict) -> dict:
         return {
             "obs": data["obs"],
+            "video": data["video"],
             "actions": data["actions"],
             "rewards": self._normalize(data["rewards"]),
             "dones": data["dones"],
@@ -191,6 +197,7 @@ class JaxVLAAgent:
             streaming = {
                 "inputs": self.network.previous_inputs,
                 "next_obs": self.latest_image,
+                "video": latest["video"][0],
                 "actions": latest["actions"][0],
                 "rewards": self._normalize(latest["rewards"][0]),
                 "dones": latest["dones"][0],
@@ -229,13 +236,28 @@ class JaxVLAAgent:
         )
         self.last_features = features
         metrics.update(value_report)
+        panels = {}
+        if self.show_video_prediction:
+            panels["predicted"] = self._prediction_panel(features, action)
         action = np.clip(
             action * self.action_scale + self.action_bias, self.action_low, self.action_high
         )
         self.prev_action = action
         return StepResult(
-            action=action, metrics=metrics, panels={}, texts={"prompt": self.instruction}
+            action=action, metrics=metrics, panels=panels, texts={"prompt": self.instruction}
         )
+
+    def _prediction_panel(self, state: jax.Array, action: np.ndarray) -> np.ndarray:
+        """前のティックに予測した、今のティックの観測の画像を縦に積んだパネル (H * n, W, 3)。エピソードの
+        始め（前のティックの予測が別のエピソードのもの）と最初のティックは黒。あわせて、今の状態と選んだ
+        行動（[-1, 1] に正規化したもの。リプレイバッファに積む遷移の行動と同じ）から次のティックの予測を作る。"""
+        if self.predicted_images is None or self._episode_start:
+            shape = self.network.video_vae.image_shape
+            images = np.zeros((len(self.image_names), *shape), dtype=np.float32)
+        else:
+            images = self.predicted_images
+        self.predicted_images = self.network.predict_video(state, np.clip(action, -1.0, 1.0))
+        return np.concatenate(list(images.transpose(0, 2, 3, 1)), axis=0)
 
     def _observe(
         self, obs: dict[str, Any], reward: float, terminated: bool, truncated: bool, info: dict
@@ -271,8 +293,10 @@ class JaxVLAAgent:
             reset_state,
         )
         self.latest_image = image.astype(jnp.bfloat16)
+        video = np.asarray(self.network.encode_video(images)).astype(ml_dtypes.bfloat16)
         self.rb.add(
             np.asarray(self.latest_image).astype(ml_dtypes.bfloat16),
+            video,
             shaped_reward,
             episode_done if self.use_done else False,
             normalized_action,
