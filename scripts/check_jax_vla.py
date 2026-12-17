@@ -447,7 +447,7 @@ def check_heads(overrides: list[str]) -> None:
         HypersphericalActionValueHead,
     )
 
-    from vla_streaming_rl.jax_vla import heads, network
+    from vla_streaming_rl.jax_vla import heads, off_policy_network, vlm_reader
 
     POLICY_HEADS = {"meanflow": MeanFlowPolicy, "tanh": TanhPolicy}
     VALUE_HEADS = {
@@ -460,7 +460,7 @@ def check_heads(overrides: list[str]) -> None:
     jax.config.update("jax_default_matmul_precision", "highest")
     cfg = compose_config(["agent=off_policy", "env=car_racing", *overrides])
     action_dim = 3
-    hc = network.head_config(cfg, action_dim)
+    hc = off_policy_network.head_config(cfg, action_dim)
     encoder = ReferenceEncoder(
         image_shapes=[(3, 96, 96)],
         action_dim=action_dim,
@@ -530,7 +530,7 @@ def check_heads(overrides: list[str]) -> None:
         return image, actions, rewards, scalar
 
     frequencies = jnp.asarray(
-        network.scalar_frequencies(
+        vlm_reader.scalar_frequencies(
             hc["token_dim"], cfg.vla.scalar_min_period, cfg.vla.scalar_max_period
         )
     )
@@ -546,7 +546,7 @@ def check_heads(overrides: list[str]) -> None:
         image, actions, rewards, scalar = observation()
         with torch.no_grad():
             ref_state = encoder.to_state(image, actions, rewards, scalar)
-        out_state = network.to_state(
+        out_state = vlm_reader.to_state(
             enc_p, frequencies, to_jax(image), to_jax(actions), to_jax(rewards), to_jax(scalar), hc
         )
         report(f"to_state ({name})", ref_state.cpu().numpy(), np.asarray(out_state))
@@ -561,7 +561,7 @@ def check_heads(overrides: list[str]) -> None:
     key = jax.random.PRNGKey(7)
 
     def loss_fn(params, state):
-        loss, info, td_error, new_stats = network.head_terms(
+        loss, info, td_error, new_stats = off_policy_network.head_terms(
             params,
             stats,
             key,

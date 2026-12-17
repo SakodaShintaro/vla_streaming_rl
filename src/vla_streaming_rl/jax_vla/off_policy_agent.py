@@ -23,19 +23,19 @@ import torch
 
 from vla_streaming_rl.agents.step_result import StepResult
 from vla_streaming_rl.jax_vla.encoder import IM_START
-from vla_streaming_rl.jax_vla.network import ACTOR_KEYS, CRITIC_KEYS, JaxVLANetwork
+from vla_streaming_rl.jax_vla.off_policy_network import ACTOR_KEYS, CRITIC_KEYS, OffPolicyNetwork
 from vla_streaming_rl.jax_vla.replay_buffer import ReplayBuffer
 from vla_streaming_rl.reward_scaler import FixedRewardScaler, RewardScaler
 from vla_streaming_rl.scalar_obs import read_scalar_obs
 
 
-class JaxVLAAgent:
+class OffPolicyAgent:
     def __init__(
         self,
         *,
         action_space: gym.spaces.Box,
         image_names: tuple[str, ...],
-        network: JaxVLANetwork,
+        network: OffPolicyNetwork,
         normalizing_by_return: bool,
         reward_scaler: RewardScaler | FixedRewardScaler,
         learning_starts: int,
