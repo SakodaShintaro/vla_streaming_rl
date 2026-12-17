@@ -6,7 +6,7 @@ defaults:
   - _self_
 
 # この設定のエージェント（build.py が組み立てるネットワークとエージェントを選ぶ）
-agent_type: vla
+agent_type: off_policy
 batch_size: 16
 actor_lr: 1e-5
 critic_lr: 1e-5
