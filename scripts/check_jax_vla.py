@@ -63,7 +63,7 @@ def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
     from vla_streaming_rl.jax_vla.encoder import IM_START, StreamEncoder
 
     cfg = compose_config(
-        ["agent=vla", "env=car_racing", f"vla.stream_window_tokens={window}", *overrides]
+        ["agent=off_policy", "env=car_racing", f"vla.stream_window_tokens={window}", *overrides]
     )
     env = make_env(cfg.env_id, cfg.env_factory, result_dir=None, seed=0)
     names = image_obs_names(env.observation_space)
@@ -458,7 +458,7 @@ def check_heads(overrides: list[str]) -> None:
 
     torch.set_float32_matmul_precision("highest")
     jax.config.update("jax_default_matmul_precision", "highest")
-    cfg = compose_config(["agent=vla", "env=car_racing", *overrides])
+    cfg = compose_config(["agent=off_policy", "env=car_racing", *overrides])
     action_dim = 3
     hc = network.head_config(cfg, action_dim)
     encoder = ReferenceEncoder(
@@ -649,7 +649,7 @@ def check_lora(steps: int) -> None:
 
     torch.set_float32_matmul_precision("highest")
     jax.config.update("jax_default_matmul_precision", "highest")
-    cfg = compose_config(["agent=vla", "env=car_racing"])
+    cfg = compose_config(["agent=off_policy", "env=car_racing"])
     vlm, _ = load_model(model_id=cfg.vla.model_id, device=torch.device("cuda"))
     index = 20
     hf_layer = vlm.model.language_model.layers[index]

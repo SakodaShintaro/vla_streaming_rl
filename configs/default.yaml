@@ -1,6 +1,6 @@
 defaults:
   - _self_
-  - agent: vla
+  - agent: off_policy
   - env: car_racing
 
 hydra:

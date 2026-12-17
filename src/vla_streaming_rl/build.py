@@ -20,7 +20,7 @@ def _instruction(env: Env, args: DictConfig) -> str:
 def build_all(env: Env, args: DictConfig) -> tuple[JaxVLANetwork, JaxVLAAgent]:
     """config が表すネットワークとエージェント（凍結した VLM が観測を読む VLA）を、どの入口のスクリプトでも
     同じようにつないだもの。"""
-    assert args.agent_type == "vla", args.agent_type
+    assert args.agent_type == "off_policy", args.agent_type
     image_names = image_obs_names(env.observation_space)
     network = JaxVLANetwork(
         image_shapes=[env.observation_space[name].shape for name in image_names],
