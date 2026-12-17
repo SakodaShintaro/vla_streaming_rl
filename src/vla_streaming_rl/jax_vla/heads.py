@@ -66,6 +66,49 @@ def sparse_init(key: jax.Array, tree, sparsity: float):
     return jax.tree_util.tree_map_with_path(prune, tree)
 
 
+def erk_sparse_init(key: jax.Array, tree, sparsity: float):
+    """Stream-X の SparseInit: 木の中の線形写像の重み ``w`` (out, in) の全体で ``sparsity`` の割合が 0 に
+    なるように、層ごとの残す割合を (in + out) / (in * out) に比例させて配り（1 を超える層はすべて残す）、
+    出力のユニットごとに入力を乱数で選んで 0 にする。初期化のときに 1 回だけ掛ける。"""
+    assert 0.0 <= sparsity < 1.0, sparsity
+
+    def is_weight(path, leaf):
+        return (
+            isinstance(path[-1], jax.tree_util.DictKey) and path[-1].key == "w" and leaf.ndim == 2
+        )
+
+    weights = {
+        jax.tree_util.keystr(path): leaf.shape
+        for path, leaf in jax.tree_util.tree_leaves_with_path(tree)
+        if is_weight(path, leaf)
+    }
+    kept = (1 - sparsity) * sum(out_dim * fan_in for out_dim, fan_in in weights.values())
+    dense: set = set()
+    while True:
+        rest = {path: shape for path, shape in weights.items() if path not in dense}
+        dense_count = sum(math.prod(weights[path]) for path in dense)
+        scale = (kept - dense_count) / max(sum(sum(shape) for shape in rest.values()), 1)
+        newly_dense = {
+            path for path, shape in rest.items() if scale * sum(shape) >= math.prod(shape)
+        }
+        if not newly_dense:
+            break
+        dense |= newly_dense
+    keys = dict(zip(weights, jax.random.split(key, max(len(weights), 1)), strict=False))
+
+    def prune(path, leaf):
+        name = jax.tree_util.keystr(path)
+        if name not in rest:
+            return leaf
+        out_dim, fan_in = leaf.shape
+        zeros = math.ceil((1 - scale * (out_dim + fan_in) / (out_dim * fan_in)) * fan_in)
+        order = jnp.argsort(jax.random.uniform(keys[name], (out_dim, fan_in)), axis=1)
+        mask = jnp.ones((out_dim, fan_in)).at[jnp.arange(out_dim)[:, None], order[:, :zeros]].set(0)
+        return leaf * mask
+
+    return jax.tree_util.tree_map_with_path(prune, tree)
+
+
 # ---------------------------------------------------------------- 方策
 
 
@@ -321,6 +364,49 @@ def actor_loss(
         return tanh_actor_loss(policy, value, policy_stats, value_stats, key, state, features, cfg)
     else:
         assert False, cfg["policy_kind"]
+
+
+# ---------------------------------------------------------------- ガウス分布の方策
+
+
+def init_gaussian_policy(key: jax.Array, state_dim: int, action_dim: int, cfg: dict) -> dict:
+    hidden_dim = cfg["policy_hidden_dim"]
+    keys = jax.random.split(key, 1 + cfg["policy_block_num"])
+    return {
+        "fc_in": nn.init_linear(keys[0], state_dim, hidden_dim),
+        "fc_mid": [nn.init_simba(k, hidden_dim, nn.init_linear) for k in keys[1:]],
+        # 0 から始めて、どの状態でも平均 0・標準偏差 softplus(0) = 0.69 の同じ分布から学び始める
+        "fc_mean": nn.init_zero_linear(hidden_dim, action_dim),
+        "fc_std": nn.init_zero_linear(hidden_dim, action_dim),
+    }
+
+
+def gaussian_distribution(p: dict, state: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """ガウス分布の方策の平均と標準偏差 (B, action_dim)。"""
+    x = nn.linear(p["fc_in"], state)
+    for block in p["fc_mid"]:
+        x = nn.simba(block, x)
+    x = nn.layer_norm(x, 1e-5)
+    return nn.linear(p["fc_mean"], x), jax.nn.softplus(nn.linear(p["fc_std"], x))
+
+
+def gaussian_sample(p: dict, key: jax.Array, state: jax.Array) -> jax.Array:
+    """方策のサンプル (B, action_dim)。行動の範囲に収まるとは限らず、実行するときに切り詰める（Stream AC と同じ）。"""
+    mean, std = gaussian_distribution(p, state)
+    return mean + jax.random.normal(key, mean.shape) * std
+
+
+def gaussian_log_prob(p: dict, state: jax.Array, sample: jax.Array):
+    """方策のサンプル (B, action_dim) の対数密度 (B,)、分布のエントロピー (B,)（どちらも定数の項を除く）、記録。"""
+    mean, std = gaussian_distribution(p, state)
+    log_prob = (-0.5 * ((sample - mean) / std) ** 2 - jnp.log(std)).sum(-1)
+    entropy = jnp.log(std).sum(-1)
+    info = {
+        "log_prob": log_prob.mean(),
+        **{f"policy_mean_{i}": mean[:, i].mean() for i in range(sample.shape[1])},
+        **{f"policy_std_{i}": std[:, i].mean() for i in range(sample.shape[1])},
+    }
+    return log_prob, entropy, info
 
 
 # ---------------------------------------------------------------- 行動価値
