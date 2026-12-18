@@ -5,8 +5,8 @@ from omegaconf import DictConfig
 
 from vla_streaming_rl.agents.instruction import ENV_INSTRUCTIONS, TOPDOWN_INSTRUCTION
 from vla_streaming_rl.image_obs import image_obs_names
-from vla_streaming_rl.jax_vla.agent import JaxVLAAgent
-from vla_streaming_rl.jax_vla.network import JaxVLANetwork
+from vla_streaming_rl.jax_vla.off_policy_agent import OffPolicyAgent
+from vla_streaming_rl.jax_vla.off_policy_network import OffPolicyNetwork
 from vla_streaming_rl.reward_scaler import build_reward_scaler
 
 
@@ -17,19 +17,19 @@ def _instruction(env: Env, args: DictConfig) -> str:
     return instruction
 
 
-def build_all(env: Env, args: DictConfig) -> tuple[JaxVLANetwork, JaxVLAAgent]:
+def build_all(env: Env, args: DictConfig) -> tuple[OffPolicyNetwork, OffPolicyAgent]:
     """config が表すネットワークとエージェント（凍結した VLM が観測を読む VLA）を、どの入口のスクリプトでも
     同じようにつないだもの。"""
     assert args.agent_type == "off_policy", args.agent_type
     image_names = image_obs_names(env.observation_space)
-    network = JaxVLANetwork(
+    network = OffPolicyNetwork(
         image_shapes=[env.observation_space[name].shape for name in image_names],
         action_dim=env.action_space.shape[0],
         args=args,
         # 乱数の鍵は seed_everything で決めた numpy の乱数から作る
         seed=int(np.random.randint(0, 2**31 - 1)),
     )
-    agent = JaxVLAAgent(
+    agent = OffPolicyAgent(
         action_space=env.action_space,
         image_names=image_names,
         network=network,

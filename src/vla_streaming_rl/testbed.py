@@ -11,12 +11,12 @@ import cv2
 import numpy as np
 
 from vla_streaming_rl.episode_log import EpisodeRecord, save_episode_data
-from vla_streaming_rl.jax_vla.agent import JaxVLAAgent
+from vla_streaming_rl.jax_vla.off_policy_agent import OffPolicyAgent
 from vla_streaming_rl.render import render_frame
 
 
 def run_arena(
-    agent: JaxVLAAgent,
+    agent: OffPolicyAgent,
     env,
     seed: int,
     render: bool,
@@ -66,7 +66,7 @@ def run_arena(
 
 
 def run_testbed(
-    agent: JaxVLAAgent,
+    agent: OffPolicyAgent,
     env,
     seed: int,
     render: bool,
