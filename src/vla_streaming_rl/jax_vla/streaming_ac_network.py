@@ -2,8 +2,8 @@
 """最新の遷移 1 つだけから学ぶ VLA のネットワーク（Stream-X の Stream AC(λ)）。
 
 ``VLMReader`` が観測を読んで作った画像のトークンの表現を、座標ごとの通算の平均と分散で正規化し、学習する射影と
-トークンを混ぜる層が状態にして、ガウス分布の方策・状態価値・予測のヘッドが読む。状態価値と方策は別々のエンコーダ
-を持ち、どちらも TD 誤差と適格度トレースで ``nn.streaming_update`` により更新する。LoRA があれば状態価値の
+トークンを混ぜる層が状態にして、ガウス分布の方策・状態価値・予測のヘッドが読む。エンコーダは状態価値の
+ネットワークの一部として学び、方策はその状態を勾配を流さずに読む。状態価値と方策はどちらも TD 誤差と適格度トレースで ``nn.streaming_update`` により更新する。LoRA があれば状態価値の
 ネットワークの一部として学ぶ。リプレイは持たない。
 """
 
@@ -18,10 +18,10 @@ from vla_streaming_rl.jax_vla.vlm_reader import VLMReader, init_encoder, lora_im
 
 sg = jax.lax.stop_gradient
 
-# パラメータの分け方。状態価値のネットワーク（エンコーダと価値ヘッド。LoRA があれば LoRA も）と方策のネットワーク
-# （エンコーダと方策ヘッド）は、どちらも TD 誤差と適格度トレースで更新する。予測ヘッドは最新の遷移の損失の勾配で更新する
+# パラメータの分け方。状態価値のネットワーク（エンコーダと価値ヘッド。LoRA があれば LoRA も）と方策ヘッド
+# は、どちらも TD 誤差と適格度トレースで更新する。予測ヘッドは最新の遷移の損失の勾配で更新する
 CRITIC_KEYS = ("encoder", "value")
-ACTOR_KEYS = ("policy_encoder", "policy")
+ACTOR_KEYS = ("policy",)
 # 状態価値のヘッドに渡す、幅が 0 の行動
 NO_ACTION = jnp.zeros((1, 0))
 
@@ -67,9 +67,7 @@ class StreamingACNetwork(VLMReader):
         self.cfg = head_config(args, action_dim)
         cfg = self.cfg
         self.key = jax.random.PRNGKey(seed)
-        k_enc, k_policy_enc, k_policy, k_value, k_pred, k_lora, k_sparse, self.key = (
-            jax.random.split(self.key, 8)
-        )
+        k_enc, k_policy, k_value, k_pred, k_lora, k_sparse, self.key = jax.random.split(self.key, 7)
         super().__init__(
             image_shapes=image_shapes, action_dim=action_dim, args=args, lora_key=k_lora
         )
@@ -81,8 +79,6 @@ class StreamingACNetwork(VLMReader):
         )
         self.params = {
             "encoder": init_encoder(k_enc, self.hidden_size, self.tokens_num, cfg),
-            # 方策は状態価値とエンコーダを共有しない（Stream AC の、別々のネットワーク）
-            "policy_encoder": init_encoder(k_policy_enc, self.hidden_size, self.tokens_num, cfg),
             **heads.erk_sparse_init(
                 k_sparse, {"policy": policy, "value": value}, args.erk_sparsity
             ),
@@ -115,19 +111,16 @@ class StreamingACNetwork(VLMReader):
     # ------------------------------------------------------------ 推論
 
     def _infer_impl(self, cfg, params, stats, key, image, action, reward, scalar_obs):
-        def state_of(enc):
-            return to_state(
-                enc,
-                self.frequencies,
-                nn.normalize_by_running_stats(stats["obs"], image.astype(jnp.float32))[None],
-                action[None],
-                reward[None],
-                scalar_obs[None],
-                cfg,
-            )
-
-        state = state_of(params["encoder"])
-        action = heads.gaussian_sample(params["policy"], key, state_of(params["policy_encoder"]))
+        state = to_state(
+            params["encoder"],
+            self.frequencies,
+            nn.normalize_by_running_stats(stats["obs"], image.astype(jnp.float32))[None],
+            action[None],
+            reward[None],
+            scalar_obs[None],
+            cfg,
+        )
+        action = heads.gaussian_sample(params["policy"], key, state)
         logits, value_stats = heads.value_logits(
             params["value"], stats["value"], state, NO_ACTION, cfg
         )
@@ -243,9 +236,7 @@ class StreamingACNetwork(VLMReader):
                 """実行した行動の対数密度と、TD 誤差の符号をかけたエントロピーの項（トレースに TD 誤差がかかると、
                 エントロピーを増やす向きになる）。"""
                 log_prob, entropy, info = heads.gaussian_log_prob(
-                    actor["policy"],
-                    state_of(actor["policy_encoder"], stats, image, transition, 0),
-                    transition["samples"][None, 1],
+                    actor["policy"], state, transition["samples"][None, 1]
                 )
                 return (log_prob + cfg["entropy_coefficient"] * jnp.sign(delta) * entropy)[0], info
 
