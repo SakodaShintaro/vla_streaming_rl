@@ -14,9 +14,14 @@ import numpy as np
 
 from vla_streaming_rl.jax_vla.off_policy_agent import OffPolicyAgent
 from vla_streaming_rl.jax_vla.off_policy_network import OffPolicyNetwork
+from vla_streaming_rl.jax_vla.streaming_ac_agent import StreamingACAgent
+from vla_streaming_rl.jax_vla.streaming_ac_network import StreamingACNetwork
+
+Network = OffPolicyNetwork | StreamingACNetwork
+Agent = OffPolicyAgent | StreamingACAgent
 
 
-def _weights(network: OffPolicyNetwork) -> dict:
+def _weights(network: Network) -> dict:
     # 凍結した LoRA の A は初期化の乱数なので、学習した B と一緒に残す
     return {
         "params": network.params,
@@ -26,14 +31,14 @@ def _weights(network: OffPolicyNetwork) -> dict:
     }
 
 
-def save_checkpoint(result_dir: Path, network: OffPolicyNetwork, agent: OffPolicyAgent) -> None:
+def save_checkpoint(result_dir: Path, network: Network, agent: Agent) -> None:
     with open(result_dir / "checkpoint.pt", "wb") as f:
         pickle.dump(jax.tree.map(np.asarray, _weights(network)), f)
     with open(result_dir / "optimizer.pt", "wb") as f:
         pickle.dump(agent.optimizer_state_dict(), f)
 
 
-def load_checkpoint_weights(checkpoint_path: Path, network: OffPolicyNetwork) -> None:
+def load_checkpoint_weights(checkpoint_path: Path, network: Network) -> None:
     """checkpoint.pt を読む。木の形が今のネットワークと違えば jax.tree.map が落ちる。"""
     with open(checkpoint_path, "rb") as f:
         saved = pickle.load(f)
@@ -47,12 +52,12 @@ def load_checkpoint_weights(checkpoint_path: Path, network: OffPolicyNetwork) ->
     print(f"Loaded {len(jax.tree.leaves(saved))} weight arrays from {checkpoint_path}")
 
 
-def load_optimizer_state(optimizer_path: Path, agent: OffPolicyAgent) -> None:
+def load_optimizer_state(optimizer_path: Path, agent: Agent) -> None:
     with open(optimizer_path, "rb") as f:
         agent.load_optimizer_state_dict(pickle.load(f))
 
 
-def parameter_count(network: OffPolicyNetwork) -> int:
+def parameter_count(network: Network) -> int:
     return network.parameter_count()
 
 

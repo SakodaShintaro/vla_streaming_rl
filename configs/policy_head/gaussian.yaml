@@ -1,0 +1,5 @@
+kind: gaussian
+hidden_dim: 512
+block_num: 1
+# エントロピーの項の係数（Stream AC(λ) の値）
+entropy_coefficient: 0.01
