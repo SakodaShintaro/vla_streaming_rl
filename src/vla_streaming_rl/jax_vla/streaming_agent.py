@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
 """最新の遷移だけから学ぶ VLA のエージェント（リプレイなし）。
 
-毎ティック、観測を読み、その観測で次の行動を方策から引き、前のティックからの遷移 1 つで 1 回更新する
-（Stream-X の Stream AC(λ)）。
+毎ティック、観測を読み、その観測で次の行動を方策から引き、前のティックからの遷移 1 つで 1 回更新する。更新の
+中身はネットワーク（``StreamingACNetwork`` か ``StreamingPathwiseNetwork``）が持つ。
 
 ``vla.use_lora_gdn`` なら、エンコーダは LoRA 付きの GDN の層を持ち、その再帰の状態をティックをまたいで
-持ち越す。LoRA は状態価値のネットワークの一部として、同じ適格度トレースで学ぶ。
+持ち越す。LoRA は価値のネットワークの一部として、同じ適格度トレースで学ぶ。
 """
 
 from typing import Any
@@ -18,17 +18,18 @@ import numpy as np
 from vla_streaming_rl.agents.step_result import StepResult
 from vla_streaming_rl.jax_vla.encoder import IM_START
 from vla_streaming_rl.jax_vla.streaming_ac_network import StreamingACNetwork
+from vla_streaming_rl.jax_vla.streaming_pathwise_network import StreamingPathwiseNetwork
 from vla_streaming_rl.reward_scaler import TraceRewardScaler
 from vla_streaming_rl.scalar_obs import SCALAR_OBS_DIM, read_scalar_obs
 
 
-class StreamingACAgent:
+class StreamingAgent:
     def __init__(
         self,
         *,
         action_space: gym.spaces.Box,
         image_names: tuple[str, ...],
-        network: StreamingACNetwork,
+        network: StreamingACNetwork | StreamingPathwiseNetwork,
         gamma: float,
         use_done: bool,
         reset_on_episode_end: bool,

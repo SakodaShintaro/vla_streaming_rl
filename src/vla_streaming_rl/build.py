@@ -5,10 +5,12 @@ from omegaconf import DictConfig
 
 from vla_streaming_rl.agents.instruction import ENV_INSTRUCTIONS, TOPDOWN_INSTRUCTION
 from vla_streaming_rl.image_obs import image_obs_names
+from vla_streaming_rl.jax_vla.checkpoint import Agent, Network
 from vla_streaming_rl.jax_vla.off_policy_agent import OffPolicyAgent
 from vla_streaming_rl.jax_vla.off_policy_network import OffPolicyNetwork
-from vla_streaming_rl.jax_vla.streaming_ac_agent import StreamingACAgent
 from vla_streaming_rl.jax_vla.streaming_ac_network import StreamingACNetwork
+from vla_streaming_rl.jax_vla.streaming_agent import StreamingAgent
+from vla_streaming_rl.jax_vla.streaming_pathwise_network import StreamingPathwiseNetwork
 from vla_streaming_rl.reward_scaler import build_reward_scaler
 
 
@@ -19,9 +21,24 @@ def _instruction(env: Env, args: DictConfig) -> str:
     return instruction
 
 
-def build_all(
-    env: Env, args: DictConfig
-) -> tuple[OffPolicyNetwork | StreamingACNetwork, OffPolicyAgent | StreamingACAgent]:
+def _streaming_agent(
+    env: Env,
+    args: DictConfig,
+    image_names: tuple[str, ...],
+    network: StreamingACNetwork | StreamingPathwiseNetwork,
+) -> StreamingAgent:
+    return StreamingAgent(
+        action_space=env.action_space,
+        image_names=image_names,
+        network=network,
+        gamma=args.gamma,
+        use_done=args.use_done,
+        reset_on_episode_end=args.reset_on_episode_end,
+        instruction=_instruction(env, args),
+    )
+
+
+def build_all(env: Env, args: DictConfig) -> tuple[Network, Agent]:
     """config が表すネットワークとエージェント（凍結した VLM が観測を読む VLA）を、どの入口のスクリプトでも
     同じようにつないだもの。"""
     image_names = image_obs_names(env.observation_space)
@@ -59,15 +76,10 @@ def build_all(
         )
     elif args.agent_type == "streaming_ac":
         network = StreamingACNetwork(**network_args)
-        agent = StreamingACAgent(
-            action_space=env.action_space,
-            image_names=image_names,
-            network=network,
-            gamma=args.gamma,
-            use_done=args.use_done,
-            reset_on_episode_end=args.reset_on_episode_end,
-            instruction=_instruction(env, args),
-        )
+        agent = _streaming_agent(env, args, image_names, network)
+    elif args.agent_type == "streaming_pathwise":
+        network = StreamingPathwiseNetwork(**network_args)
+        agent = _streaming_agent(env, args, image_names, network)
     else:
         assert False, args.agent_type
     return network, agent
