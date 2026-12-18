@@ -567,6 +567,7 @@ def check_heads(overrides: list[str]) -> None:
             key,
             features,
             state,
+            state,
             to_jax(next_state_t),
             to_jax(action_t),
             to_jax(reward_t),
