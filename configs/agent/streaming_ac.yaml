@@ -3,6 +3,7 @@ defaults:
   - /policy_head: gaussian
   - /value_head: mlp  # [mlp, hyperspherical]
   - /prediction_head: meanflow  # [meanflow, latent_td]
+  - /vla: default
   - _self_
 
 # この設定のエージェント（build.py が組み立てるネットワークとエージェントを選ぶ）
@@ -17,37 +18,3 @@ optimizer_retention: 0.99995
 # Stream-X の SparseInit: 方策と価値ヘッドの線形写像の重みのうち、初期化で 0 にする割合（層ごとの割合は
 # 入出力の幅で配る）
 erk_sparsity: 0.95
-
-vla:
-  model_id: Qwen/Qwen3.5-0.8B
-  # 画像のトークンの位置の活性を平均する層の範囲 [image_layer_start, image_layer_stop)。
-  # 0 は言語モデルに入る前の埋め込み（ViT の出力そのもの）で、null は最後の層まで。
-  # ViT の特徴だけを使うなら 0 と 1
-  image_layer_start: 23
-  image_layer_stop: 24
-  # 位置ごとに射影する幅。スカラーの観測も1つずつこの幅のトークンにする。状態の幅は
-  # (画像のトークンの数 + スカラーの数) * token_dim。画像のトークンは
-  # 256px の画像1枚で 8x8
-  token_dim: 64
-  # スカラーをトークンにする sin/cos の周期の範囲。最短の周期は残りの収益の 1 と 2 を分け、
-  # 最長の周期は episode_step などの最大の値を1周期に収める
-  scalar_min_period: 0.5
-  scalar_max_period: 4096.0
-  # ヘッドに渡す前にトークンどうしを混ぜる Transformer の層の数（0 なら混ぜない）、注意の
-  # ヘッドの数、残差の layer scale の初期値
-  token_mixer_layers: 2
-  token_mixer_heads: 4
-  token_mixer_layer_scale_init: 0.0001
-  # VLM はステップごとの文（エピソードの始めは指示の文から始まる。続けて前の行動と報酬とスカラーの観測）と画像を
-  # 1本の流れとして読み続ける。full attention の層の KV に残す直近のトークンの数（Animal-AI では 1 ステップが
-  # 約 170 トークンなので、約 256 ステップ分）。最も古いトークンから落とす。1 ステップのトークンの数以上にする。
-  # GDN の層の再帰状態は窓に関係なく持ち越す。
-  stream_window_tokens: 44032
-  # true なら、ヘッドが読む層（image_layer_start の1層）の直前の num_lora_gdn_layers 層の GDN に LoRA を
-  # 付ける。その LoRA は状態価値のネットワークの一部として学ぶ
-  use_lora_gdn: false
-  # LoRA 付きの GDN の層の数。image_layer_start が 23 なら 3 で層 20〜22（言語モデルの確認では3層で初めて記憶が効いた）
-  num_lora_gdn_layers: 3
-  # LoRA のランクと alpha（delta W = alpha / rank * B A）
-  gdn_lora_rank: 8
-  gdn_lora_alpha: 16.0
