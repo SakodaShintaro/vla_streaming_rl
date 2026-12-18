@@ -173,6 +173,37 @@ def fourier_embeds_np(embed_dim: int, coords: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------- 最適化
 
 
+def init_streaming_optimizer(params) -> dict:
+    """``streaming_update`` の状態（パラメータと同じ形の、適格度トレースと増分の大きさの減衰つきの最大値）。"""
+    return {
+        "trace": jax.tree.map(jnp.zeros_like, params),
+        "max": jax.tree.map(jnp.zeros_like, params),
+    }
+
+
+def streaming_update(
+    params,
+    grads,
+    state: dict,
+    delta: jax.Array,
+    lr: float,
+    trace_decay: float,
+    retention: float,
+    reset: jax.Array,
+):
+    """Stream-X の StreamingOptimizer の 1 回の更新。トレース z <- trace_decay * z + grads を進め、増分
+    delta * z を、その絶対値の減衰つきの最大値 v <- max(retention * v, |delta * z|) で要素ごとに割って
+    lr 倍を足す。1 回の変位は要素ごとに lr 以下になる。``reset`` ならトレースを更新のあとで消す。"""
+    eps = 1e-8
+    trace = jax.tree.map(lambda z, g: trace_decay * z + g, state["trace"], grads)
+    largest = jax.tree.map(
+        lambda v, z: jnp.maximum(retention * v, jnp.abs(delta * z)), state["max"], trace
+    )
+    params = jax.tree.map(lambda w, z, v: w + lr * delta * z / (v + eps), params, trace, largest)
+    trace = jax.tree.map(lambda z: jnp.where(reset, 0.0, z), trace)
+    return params, {"trace": trace, "max": largest}
+
+
 def global_norm(tree) -> jax.Array:
     return jnp.sqrt(sum(jnp.sum(x * x) for x in jax.tree.leaves(tree)))
 
@@ -182,3 +213,26 @@ def clip_by_global_norm(tree, max_norm: float):
     norm = global_norm(tree)
     scale = jnp.minimum(max_norm / (norm + 1e-6), 1.0)
     return jax.tree.map(lambda x: x * scale, tree), norm
+
+
+# ---------------------------------------------------------------- 通算の平均と分散
+
+
+def init_running_stats(shape: tuple[int, ...]) -> dict:
+    return {"count": jnp.zeros(()), "mean": jnp.zeros(shape), "sum_squares": jnp.zeros(shape)}
+
+
+def update_running_stats(stats: dict, x: jax.Array) -> dict:
+    """座標ごとの通算の平均と、平均からの偏差の 2 乗和を 1 サンプル進める（Welford）。"""
+    count = stats["count"] + 1
+    mean = stats["mean"] + (x - stats["mean"]) / count
+    sum_squares = stats["sum_squares"] + (x - stats["mean"]) * (x - mean)
+    return {"count": count, "mean": mean, "sum_squares": sum_squares}
+
+
+def normalize_by_running_stats(stats: dict, x: jax.Array) -> jax.Array:
+    """座標ごとに平均を引いて標準偏差で割る。標本分散が取れない 1 サンプルまでは分散を 1 とする。"""
+    variance = jnp.where(
+        stats["count"] < 2, 1.0, stats["sum_squares"] / jnp.maximum(stats["count"] - 1, 1)
+    )
+    return (x - stats["mean"]) * jax.lax.rsqrt(variance + 1e-8)

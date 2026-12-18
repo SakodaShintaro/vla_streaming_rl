@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+import math
+
 import gymnasium as gym
 import numpy as np
 import torch
@@ -41,6 +43,34 @@ class FixedRewardScaler:
 
     def normalize(self, reward: torch.Tensor) -> torch.Tensor:
         return reward * self.scale
+
+
+class TraceRewardScaler:
+    """Stream-X の ScaleReward: 報酬を、割引報酬のトレース U <- gamma * U + r の通算の標準偏差で割る。
+
+    収益の尺度で割るのが自然だが、収益は先の報酬で決まるので流れの中では使えない。トレースはその因果的な
+    代わりで、エピソードの終わりで 0 に戻す。"""
+
+    def __init__(self, gamma: float) -> None:
+        self.gamma = gamma
+        self.trace = 0.0
+        self.count = 0
+        self.mean = 0.0
+        self.sum_squares = 0.0
+
+    def update(self, reward: float, episode_end: bool) -> None:
+        self.trace = self.gamma * self.trace + reward
+        self.count += 1
+        mean = self.mean + (self.trace - self.mean) / self.count
+        self.sum_squares += (self.trace - self.mean) * (self.trace - mean)
+        self.mean = mean
+        if episode_end:
+            self.trace = 0.0
+
+    def scale(self, reward: float) -> float:
+        # 標本分散が取れない 1 サンプルまでは分散を 1 とする
+        variance = 1.0 if self.count < 2 else self.sum_squares / (self.count - 1)
+        return reward / math.sqrt(variance + 1e-8)
 
 
 def build_reward_scaler(mode: str, fixed_scale: float) -> RewardScaler | FixedRewardScaler:
