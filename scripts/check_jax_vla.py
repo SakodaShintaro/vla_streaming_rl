@@ -89,6 +89,7 @@ def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
         image_layer_start=cfg.vla.image_layer_start,
         image_layer_stop=cfg.vla.image_layer_stop,
         lora_start=None,
+        lora_vision=False,
         stream_window_tokens=cfg.vla.stream_window_tokens,
     )
     instruction = f"{IM_START}user\nDrive the red car along the gray road.\n"
@@ -147,7 +148,7 @@ def check_encoder(steps: int, window: int, overrides: list[str]) -> None:
                 .cpu()
                 .numpy()
             )
-        out, _, _ = jax_encoder.represent(
+        out, _, _, _, _ = jax_encoder.represent(
             images, scalar_obs, action, reward, step_instruction, reset
         )
         worst_torch = max(worst_torch, report(f"step {step} torch bf16 vs fp32", ref, bf16))
@@ -656,7 +657,7 @@ def check_lora(steps: int) -> None:
     vlm, _ = load_model(model_id=cfg.vla.model_id, device=torch.device("cuda"))
     index = 20
     hf_layer = vlm.model.language_model.layers[index]
-    rank, alpha = cfg.vla.gdn_lora_rank, cfg.vla.gdn_lora_alpha
+    rank, alpha = cfg.vla.lora_rank, cfg.vla.lora_alpha
     torch.manual_seed(0)
     layer = LoRAGDNLayer(hf_layer, LORA_TARGETS, rank, alpha, False)
     with torch.no_grad():

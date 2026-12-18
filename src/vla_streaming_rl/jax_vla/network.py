@@ -3,11 +3,13 @@
 
 凍結した VLM（``StreamEncoder``）が観測を読んで画像のトークンの表現を作り、学習する射影とトークンを混ぜる
 層が状態にして、方策・行動価値・予測のヘッドが読む。学習（リプレイの窓と、``streaming_update`` なら最新の
-窓）、推論、LoRA 付きの GDN の層の読みは、それぞれ 1 つの jit した関数にしてある。
+窓）、推論、LoRA 付きの層の読みは、それぞれ 1 つの jit した関数にしてある。
 
-``streaming_update`` の LoRA の勾配は、前のティックの読みについて取る。前のティックの LoRA 付きの層の
-入力・状態・感度と、そのときの LoRA の重み（1 回前の更新の重み）を残しておき、学習の中で層を読み直して
-勾配を取る。値は前のティックで読んだものと同じになる。
+``use_lora`` なら、ヘッドが読む層の手前の ``num_lora_layers`` 層（GDN と full attention）に LoRA を付け、
+``lora_vision`` ならビジョンタワーにも付ける（lora_qwen.py を参照）。``streaming_update`` の LoRA の勾配は、
+前のティックの読みについて取る。前のティックの LoRA 付きの層の入力・状態・感度と、そのときの LoRA の重み
+（1 回前の更新の重み）を残しておき、学習の中で層を読み直して勾配を取る。値は前のティックで読んだものと
+同じになる。
 """
 
 import math
@@ -18,7 +20,7 @@ import numpy as np
 import optax
 from omegaconf import DictConfig
 
-from vla_streaming_rl.jax_vla import heads, lora_gdn, nn, qwen
+from vla_streaming_rl.jax_vla import heads, lora_gdn, lora_qwen, nn, qwen
 from vla_streaming_rl.jax_vla.encoder import StreamEncoder
 from vla_streaming_rl.jax_vla.taesd import TAESD
 from vla_streaming_rl.scalar_obs import STATE_SCALAR_INDICES
@@ -276,27 +278,11 @@ def head_terms(
     return loss, info, td_error, sg(new_stats)
 
 
-def lora_image(const: dict, lora: list, scale: float, inputs: dict) -> jax.Array:
-    """LoRA 付きの GDN の層を、残した入力・状態・感度から読み直した画像のトークンの出力 (P, hidden)。"""
-    y, _, _ = lora_gdn.stack_forward(
-        const["bases"],
-        const["frozen"],
-        lora,
-        scale,
-        inputs["x"],
-        inputs["valid"],
-        inputs["length"],
-        inputs["states"],
-        inputs["traces"],
-    )
-    return y[inputs["image_positions"]]
-
-
 class JaxVLANetwork:
     """パラメータ・最適化器の状態・ヘッドの統計と、jit した学習・推論・表現の関数を持つ。
 
     ``represent`` は観測を流れに積んで画像のトークンの表現 (num_positions, hidden_size) を返す
-    （``use_lora_gdn`` なら LoRA 付きの GDN の層の出力で、再帰の状態と感度を 1 ティック進める）。"""
+    （``use_lora`` なら LoRA 付きの層の出力で、層の状態と感度を 1 ティック進める）。"""
 
     def __init__(
         self,
@@ -309,17 +295,21 @@ class JaxVLANetwork:
         vla = args.vla
         self.cfg = head_config(args, action_dim)
         cfg = self.cfg
-        self.use_lora_gdn = vla.use_lora_gdn
-        lora_start = vla.image_layer_start - vla.num_lora_gdn_layers if self.use_lora_gdn else None
-        if self.use_lora_gdn:
+        self.use_lora = vla.use_lora
+        lora_start = vla.image_layer_start - vla.num_lora_layers if self.use_lora else None
+        self.lora_vision = self.use_lora and vla.lora_vision
+        if self.use_lora:
             assert vla.image_layer_stop == vla.image_layer_start + 1
-            assert vla.num_lora_gdn_layers >= 1, vla.num_lora_gdn_layers
+            assert 1 <= vla.num_lora_layers <= vla.image_layer_start, vla.num_lora_layers
+            # ビジョンタワーの出力は言語モデルの最初の層に入るので、言語モデルの層もすべて LoRA 付きにする
+            assert not self.lora_vision or lora_start == 0, (vla.lora_vision, lora_start)
         self.encoder = StreamEncoder(
             vla.model_id,
             [tuple(shape) for shape in image_shapes],
             vla.image_layer_start,
             vla.image_layer_stop,
             lora_start,
+            self.lora_vision,
             vla.stream_window_tokens,
         )
         # 動画予測の目標を作る凍結した VAE（予測ヘッドが video のときだけ）
@@ -352,25 +342,40 @@ class JaxVLANetwork:
         # 勾配では学習しないが学習中に変わる、ヘッドの状態
         self.stats = {"policy": policy_stats, "value": value_stats, "prediction": prediction_stats}
 
-        # LoRA 付きの GDN の層の元の重み（凍結）、凍結した A、学習する LoRA
-        self.lora_scale = vla.gdn_lora_alpha / vla.gdn_lora_rank
-        self.lora: list[dict] = []
+        # LoRA 付きの層の元の重み（凍結）、GDN の層の凍結した A、学習する LoRA。層の種類（"gdn" か
+        # "attention"）は jit の外の定数
+        self.lora_scale = vla.lora_alpha / vla.lora_rank
+        self.lora_rank = vla.lora_rank
+        self.lora_kinds: tuple[str, ...] = ()
+        self.lora: dict = {"text": [], "vision": {}}
         self.const = {"bases": [], "frozen": []}
-        if self.use_lora_gdn:
+        if self.use_lora:
             layers = self.encoder.weights["text"]["layers"]
+            k_text, k_vision = jax.random.split(k_lora)
+            kinds = []
             for index, key in zip(
                 range(lora_start, vla.image_layer_start),
-                jax.random.split(k_lora, vla.num_lora_gdn_layers),
+                jax.random.split(k_text, vla.num_lora_layers),
                 strict=True,
             ):
-                assert qwen.is_gdn(index), index
-                base = lora_gdn.load_base(layers[index])
-                lora, frozen = lora_gdn.init_lora(key, base, vla.gdn_lora_rank)
+                if qwen.is_gdn(index):
+                    base = lora_gdn.load_base(layers[index])
+                    lora, frozen = lora_gdn.init_lora(key, base, vla.lora_rank)
+                    kinds.append("gdn")
+                else:
+                    base = lora_qwen.load_attention_base(layers[index])
+                    lora, frozen = lora_qwen.init_attention_lora(key, base, vla.lora_rank), {}
+                    kinds.append("attention")
                 self.const["bases"].append(base)
                 self.const["frozen"].append(frozen)
-                self.lora.append(lora)
-            self.lora_rank = vla.gdn_lora_rank
-            self._reset_gdn()
+                self.lora["text"].append(lora)
+            self.lora_kinds = tuple(kinds)
+            if self.lora_vision:
+                self.const["vision"] = self.encoder.weights["vision"]
+                self.lora["vision"] = lora_qwen.init_vision_lora(
+                    k_vision, self.encoder.weights["vision"], vla.lora_rank
+                )
+            self._reset_lora()
         # 前のティックの LoRA 付きの層の読み（streaming の勾配を取り直すのに使う）
         self.previous_inputs: dict | None = None
         self.latest_inputs: dict | None = None
@@ -378,6 +383,9 @@ class JaxVLANetwork:
         self._infer = jax.jit(lambda *inputs: self._infer_impl(cfg, *inputs))
         self._predict_video = jax.jit(self._predict_video_impl)
         self._lora_represent = jax.jit(self._lora_represent_impl)
+        # 感度の更新は層の読みとは別の jit にする。同じ jit にすると一時領域が 7GiB を超える（Animal-AI の
+        # 1 ティックで、別なら層の読みが 0.5GiB、全層の感度の更新が 0.8GiB）
+        self._advance_traces = jax.jit(self._advance_traces_impl)
 
     # ------------------------------------------------------------ 表現
 
@@ -417,21 +425,75 @@ class JaxVLANetwork:
         )
         return np.asarray(images)
 
-    def _reset_gdn(self) -> None:
-        self.gdn_states = [lora_gdn.init_state(base) for base in self.const["bases"]]
-        self.traces = [lora_gdn.init_trace(base, self.lora_rank) for base in self.const["bases"]]
+    def _reset_lora(self) -> None:
+        """LoRA 付きの層の状態（GDN の層の再帰の状態、full attention の層の KV）と感度を空にする。"""
+        self.lora_states = []
+        self.traces = []
+        for kind, base in zip(self.lora_kinds, self.const["bases"], strict=True):
+            if kind == "gdn":
+                self.lora_states.append(lora_gdn.init_state(base))
+                self.traces.append(lora_gdn.init_trace(base, self.lora_rank))
+            elif kind == "attention":
+                self.lora_states.append(lora_qwen.init_attention_state(base, self.encoder.capacity))
+                self.traces.append({})
+            else:
+                assert False, kind
 
-    def _lora_represent_impl(self, const, lora, x, valid, length, states, traces, image_positions):
-        y, next_states, auxes = lora_gdn.stack_forward(
-            const["bases"], const["frozen"], lora, self.lora_scale, x, valid, length, states, traces
-        )
-        new_traces = [
-            lora_gdn.advance_trace(base, frozen, self.lora_scale, trace, aux, S, valid)
-            for base, frozen, trace, aux, (S, _) in zip(
-                const["bases"], const["frozen"], traces, auxes, states, strict=True
+    def lora_image(self, const: dict, lora: dict, inputs: dict) -> tuple[jax.Array, list, list]:
+        """LoRA 付きの層（``lora_vision`` ならビジョンタワーも）を、残した入力・状態・感度から読み直した
+        画像のトークンの出力 (P, hidden) と、層ごとの次の状態と感度を進める量。"""
+        x = inputs["x"]
+        if self.lora_vision:
+            image_tokens = lora_qwen.vision_forward(
+                const["vision"],
+                lora["vision"],
+                self.lora_scale,
+                self.encoder.vision_tables,
+                inputs["patches"],
+                self.encoder.vision_config["num_heads"],
             )
-        ]
-        return y[image_positions], next_states, new_traces
+            x = x.at[inputs["image_positions"]].set(image_tokens.astype(x.dtype))
+        y, next_states, auxes = lora_qwen.stack_forward(
+            self.lora_kinds,
+            const["bases"],
+            const["frozen"],
+            lora["text"],
+            self.lora_scale,
+            x,
+            inputs["valid"],
+            inputs["length"],
+            inputs["states"],
+            inputs["traces"],
+            inputs["stream"],
+        )
+        return y[inputs["image_positions"]], next_states, auxes
+
+    def _lora_represent_impl(self, const, lora, inputs):
+        return self.lora_image(const, lora, inputs)
+
+    def _advance_traces_impl(self, const: dict, auxes: list[dict], inputs: dict) -> list[dict]:
+        """GDN の層の感度をこのステップの分だけ進める。full attention の層は感度を持たない（空のまま）。"""
+        new_traces = []
+        for kind, base, frozen, trace, aux, state in zip(
+            self.lora_kinds,
+            const["bases"],
+            const["frozen"],
+            inputs["traces"],
+            auxes,
+            inputs["states"],
+            strict=True,
+        ):
+            if kind == "gdn":
+                new_traces.append(
+                    lora_gdn.advance_trace(
+                        base, frozen, self.lora_scale, trace, aux, state[0], inputs["valid"]
+                    )
+                )
+            elif kind == "attention":
+                new_traces.append({})
+            else:
+                assert False, kind
+        return new_traces
 
     def represent(
         self,
@@ -442,33 +504,27 @@ class JaxVLANetwork:
         instruction: str,
         reset_state: bool,
     ) -> jax.Array:
-        out, image_positions, length = self.encoder.represent(
+        out, image_positions, length, stream, patches = self.encoder.represent(
             images, scalar_obs, prev_action, reward, instruction, reset_state
         )
-        if not self.use_lora_gdn:
+        if not self.use_lora:
             return out
         if reset_state:
-            self._reset_gdn()
+            self._reset_lora()
         inputs = {
             "x": out,
             "valid": jnp.arange(out.shape[0]) < length,
             "length": jnp.asarray(length, dtype=jnp.int32),
-            "states": self.gdn_states,
+            "states": self.lora_states,
             "traces": self.traces,
             "image_positions": jnp.asarray(image_positions, dtype=jnp.int32),
-            # このティックの読みに使った LoRA の重み。次のティックの学習の勾配はこの重みで取る
-            "lora": self.lora,
+            "stream": stream,
+            "patches": patches,
         }
-        image, self.gdn_states, self.traces = self._lora_represent(
-            self.const,
-            self.lora,
-            inputs["x"],
-            inputs["valid"],
-            inputs["length"],
-            inputs["states"],
-            inputs["traces"],
-            inputs["image_positions"],
-        )
+        image, self.lora_states, auxes = self._lora_represent(self.const, self.lora, inputs)
+        self.traces = self._advance_traces(self.const, auxes, inputs)
+        # このティックの読みに使った LoRA の重み。次のティックの学習の勾配はこの重みで取る
+        inputs["lora"] = self.lora
         self.previous_inputs = self.latest_inputs
         self.latest_inputs = inputs
         return image
@@ -531,7 +587,7 @@ class JaxVLANetwork:
         cfg = self.cfg
         frequencies = self.frequencies
         features = self.gamma_features
-        lora_scale = self.lora_scale
+        lora_image = self.lora_image
 
         def window_states(enc, obs, actions, rewards, scalar_obs):
             state = to_state(
@@ -556,8 +612,9 @@ class JaxVLANetwork:
             weights = batch["weights"]
             if streaming is not None:
                 # 前のティックの表現を LoRA まで勾配が届くように読み直し、最新の窓を 1 サンプル足す。
-                # 予測ヘッドの損失の勾配は LoRA に流さない（予測しやすい表現に寄って状態の尺度が膨らむ）
-                image = lora_image(const, train["lora"], lora_scale, streaming["inputs"])
+                # 自分の状態の潜在を予測するヘッドの損失の勾配は LoRA に流さない（予測しやすい表現に寄って
+                # 状態の尺度が膨らむ）。video は目標が凍結した VAE の潜在で動かないので、LoRA まで流す
+                image = lora_image(const, train["lora"], streaming["inputs"])[0]
                 stream_obs = jnp.stack([image, streaming["next_obs"].astype(jnp.float32)])[None]
                 stream_state, stream_next_state = window_states(
                     enc,
@@ -567,7 +624,11 @@ class JaxVLANetwork:
                     streaming["scalar_obs"][None],
                 )
                 state = jnp.concatenate([state, stream_state])
-                prediction_state = jnp.concatenate([prediction_state, sg(stream_state)])
+                if cfg["prediction_kind"] == "video":
+                    stream_prediction_state = stream_state
+                else:
+                    stream_prediction_state = sg(stream_state)
+                prediction_state = jnp.concatenate([prediction_state, stream_prediction_state])
                 next_state = jnp.concatenate([next_state, stream_next_state])
                 video = jnp.concatenate([video, streaming["video"][None]])
                 action = jnp.concatenate([action, streaming["actions"][None, 1]])

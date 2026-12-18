@@ -29,7 +29,7 @@ result_dir=~/data/$(date +%Y%m%d_%H%M%S)_${AGENT}_${ENV}
 uv run python scripts/train.py \
   agent=$AGENT \
   env=$ENV \
-  vla.use_lora_gdn=true \
+  vla.use_lora=true \
   streaming_update=true \
   batch_size=1 \
   $STREAM_LR \
@@ -42,6 +42,8 @@ uv run python scripts/train.py \
   env=$ENV \
   batch_size=16 \
   $OFF16_LR \
+  vla.use_lora=false \
+  streaming_update=false \
   result_dir=$result_dir \
   exp_name=off_policy_bs16
 
@@ -51,5 +53,7 @@ uv run python scripts/train.py \
   env=$ENV \
   batch_size=1 \
   $OFF1_LR \
+  vla.use_lora=false \
+  streaming_update=false \
   result_dir=$result_dir \
   exp_name=off_policy_bs1

@@ -14,8 +14,8 @@ lora_lr: 1e-5
 lora_beta1: 0.999
 weight_decay: 0.01
 # true なら、最新の遷移を毎ティックのバッチに 1 サンプル足し、その勾配で LoRA を RTRL で学ぶ（2層以上では
-# 層ごとに閉じた近似）。vla.use_lora_gdn が true のときだけ
-streaming_update: false
+# 層ごとに閉じた近似）。vla.use_lora が true のときだけ
+streaming_update: true
 # 行動を選ぶとき、方策から引いてこの数の候補のうち主の割引率の Q が最大のものを実行する（1 なら方策の行動そのまま）
 infer_best_of_n: 1
 
@@ -44,11 +44,14 @@ vla:
   # 約 170 トークンなので、約 256 ステップ分）。最も古いトークンから落とす。1 ステップのトークンの数以上にする。
   # GDN の層の再帰状態は窓に関係なく持ち越す。
   stream_window_tokens: 44032
-  # true なら、ヘッドが読む層（image_layer_start の1層）の直前の num_lora_gdn_layers 層の GDN に LoRA を
-  # 付ける。その LoRA は streaming_update で学ぶ
-  use_lora_gdn: false
-  # LoRA 付きの GDN の層の数。image_layer_start が 23 なら 3 で層 20〜22（言語モデルの確認では3層で初めて記憶が効いた）
-  num_lora_gdn_layers: 3
+  # true なら、ヘッドが読む層（image_layer_start の1層）の直前の num_lora_layers 層（GDN と full attention）に
+  # LoRA を付ける。その LoRA は streaming_update で学ぶ。GDN の層は再帰の状態を通る過去のステップへの勾配を
+  # RTRL で運び、full attention の層は過去のステップの KV への勾配を切る
+  use_lora: true
+  # LoRA 付きの層の数。image_layer_start が 23 なら、23 で言語モデルの層 0〜22 のすべて
+  num_lora_layers: 23
+  # true なら、ビジョンタワーにも LoRA を付ける（num_lora_layers が image_layer_start のときだけ）
+  lora_vision: true
   # LoRA のランクと alpha（delta W = alpha / rank * B A）
-  gdn_lora_rank: 8
-  gdn_lora_alpha: 16.0
+  lora_rank: 8
+  lora_alpha: 16.0

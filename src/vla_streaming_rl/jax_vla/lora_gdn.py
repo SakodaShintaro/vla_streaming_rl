@@ -20,28 +20,29 @@ RECURRENT_TARGETS = ("k", "v", "a", "b")
 
 
 def load_base(tw_layer: dict) -> dict:
-    """qwen.load_weights の GDN の層の重みを、層の計算に使う fp32 の元の重みにする。"""
+    """qwen.load_weights の GDN の層の重みを、層の計算に使う元の重みにする。行列は bf16 のまま持ち、
+    fp32 の入力と掛けるときに fp32 にする（bf16 から fp32 への変換は値を変えない）。"""
     H = tw_layer["A_log"].shape[0]
     DV = tw_layer["onorm"].shape[0]
     DK = (tw_layer["qkv"].shape[0] - H * DV) // (2 * H)
-    qkv = tw_layer["qkv"].astype(jnp.float32)
+    qkv = tw_layer["qkv"]
     return {
         "input_norm": tw_layer["ln_in"],
         "q": qkv[: H * DK],
         "k": qkv[H * DK : 2 * H * DK],
         "v": qkv[2 * H * DK :],
         "conv": tw_layer["conv"].astype(jnp.float32),
-        "z": tw_layer["z"].astype(jnp.float32),
-        "a": tw_layer["a"].astype(jnp.float32),
-        "b": tw_layer["b"].astype(jnp.float32),
+        "z": tw_layer["z"],
+        "a": tw_layer["a"],
+        "b": tw_layer["b"],
         "A_log": tw_layer["A_log"],
         "dt_bias": tw_layer["dt_bias"],
         "out_norm": tw_layer["onorm"].astype(jnp.float32),
-        "out": tw_layer["out"].astype(jnp.float32),
+        "out": tw_layer["out"],
         "post_norm": tw_layer["ln_post"],
-        "gate": tw_layer["gate"].astype(jnp.float32),
-        "up": tw_layer["up"].astype(jnp.float32),
-        "down": tw_layer["down"].astype(jnp.float32),
+        "gate": tw_layer["gate"],
+        "up": tw_layer["up"],
+        "down": tw_layer["down"],
     }
 
 

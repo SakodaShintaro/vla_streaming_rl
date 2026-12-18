@@ -101,13 +101,13 @@ class ReferenceEncoder(nn.Module):
         self._reset_stream()
         self.image_layers = slice(vla_config.image_layer_start, vla_config.image_layer_stop)
         self.image_pad_id = self.processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")
-        self.use_lora_gdn = vla_config.use_lora_gdn
+        self.use_lora_gdn = vla_config.use_lora
         if self.use_lora_gdn:
             # hidden_states[i] は層 i - 1 の出力なので、ヘッドが読む層を出すのは層 start - 1。
             # LoRA 付きの GDN の層はそこまでの num_lora_gdn_layers 層で、表現は最も下の層の入力
             assert vla_config.image_layer_stop == vla_config.image_layer_start + 1
-            assert vla_config.num_lora_gdn_layers >= 1, vla_config.num_lora_gdn_layers
-            self.lora_gdn_start = vla_config.image_layer_start - vla_config.num_lora_gdn_layers
+            assert vla_config.num_lora_layers >= 1, vla_config.num_lora_layers
+            self.lora_gdn_start = vla_config.image_layer_start - vla_config.num_lora_layers
             lora_gdn_indices = range(self.lora_gdn_start, vla_config.image_layer_start)
             for index in lora_gdn_indices:
                 assert text_config.layer_types[index] == "linear_attention", index
@@ -116,8 +116,8 @@ class ReferenceEncoder(nn.Module):
                     LoRAGDNLayer(
                         self.vlm.model.language_model.layers[index],
                         LORA_TARGETS,
-                        vla_config.gdn_lora_rank,
-                        vla_config.gdn_lora_alpha,
+                        vla_config.lora_rank,
+                        vla_config.lora_alpha,
                         False,
                     )
                     for index in lora_gdn_indices

@@ -6,7 +6,7 @@
 critic（価値ヘッド）・LoRA の 3 つの AdamW で、勾配は方策ヘッド、それ以外のヘッドとエンコーダ、LoRA の
 3 組に分けてクリップする。
 
-``vla.use_lora_gdn`` なら、エンコーダは LoRA 付きの GDN の層を持ち、その再帰の状態をティックをまたいで
+``vla.use_lora`` なら、エンコーダは LoRA 付きの層を持ち、その状態（GDN の再帰の状態と KV）をティックをまたいで
 持ち越す。``streaming_update`` なら、毎ティック、最新の窓をリプレイのバッチに 1 サンプル足し、その勾配が
 LoRA まで届く。
 """
@@ -67,7 +67,7 @@ class JaxVLAAgent:
         self.is_learning = False
         self.streaming_update = streaming_update
         # RTRL で学ぶのは LoRA なので、LoRA がなければ使えない
-        assert network.use_lora_gdn or not streaming_update
+        assert network.use_lora or not streaming_update
 
         actor_opt = optax.adamw(actor_lr, weight_decay=weight_decay)
         critic_opt = optax.adamw(critic_lr, weight_decay=weight_decay)
@@ -78,7 +78,7 @@ class JaxVLAAgent:
             "actor": actor_opt.init({k: params[k] for k in ACTOR_KEYS}),
             "critic": critic_opt.init({k: params[k] for k in CRITIC_KEYS}),
         }
-        if network.use_lora_gdn:
+        if network.use_lora:
             self.opt_state["lora"] = lora_opt.init(network.lora)
         self._learn_step, self._td_error = network.make_learn(
             actor_opt, critic_opt, lora_opt, max_grad_norm

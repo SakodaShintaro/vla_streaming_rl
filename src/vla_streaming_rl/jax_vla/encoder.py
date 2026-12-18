@@ -45,9 +45,11 @@ def pad_length(length: int) -> int:
 class StreamEncoder:
     """観測の画像と文を流れに積んで読み、ヘッドが読む層の画像のトークンの活性を返す。
 
-    ``lora_start`` が None でなければ（LoRA 付きの GDN の層を使うとき）、凍結した層は
-    ``lora_start`` の手前までで、その層の入力（このステップの全トークン）を返す。そうでなければ
-    hidden_states の ``[image_layer_start, image_layer_stop)`` での画像のトークンの活性の平均を返す。
+    ``lora_start`` が None でなければ（LoRA 付きの層を使うとき）、凍結した層は ``lora_start`` の
+    手前までで、その層の入力（このステップの全トークン）を返す。そうでなければ hidden_states の
+    ``[image_layer_start, image_layer_stop)`` での画像のトークンの活性の平均を返す。
+    ``lora_vision`` なら（ビジョンタワーにも LoRA を付けるとき。``lora_start`` は 0）、凍結した
+    ビジョンタワーは読まず、画像のトークンの位置を 0 にした埋め込みと、ビジョンタワーに入れるパッチを返す。
     """
 
     def __init__(
@@ -57,6 +59,7 @@ class StreamEncoder:
         image_layer_start: int,
         image_layer_stop: int,
         lora_start: int | None,
+        lora_vision: bool,
         stream_window_tokens: int,
     ) -> None:
         config = qwen.load_config(model_id)
@@ -70,6 +73,8 @@ class StreamEncoder:
         )
         self.image_layers = (image_layer_start, image_layer_stop)
         self.lora_start = lora_start
+        assert not lora_vision or lora_start == 0, (lora_vision, lora_start)
+        self.lora_vision = lora_vision
         # 読む凍結した層の数。重みは LoRA 付きの層の元の重みにも使うので、ヘッドが読む層の手前まで読み込む
         self.num_layers = lora_start if lora_start is not None else image_layer_stop - 1
         self.weights = qwen.load_weights(model_id, image_layer_stop - 1)
@@ -104,6 +109,11 @@ class StreamEncoder:
 
         num_heads = self.vision_config["num_heads"]
         vision_config = self.vision_config
+        self._patchify = jax.jit(
+            lambda resize_h, resize_w, images: qwen.patchify(
+                images, resize_h, resize_w, vision_config
+            )
+        )
         self._vision = jax.jit(
             lambda vw, tables, resize_h, resize_w, images: qwen.vision_forward(
                 vw, tables, qwen.patchify(images, resize_h, resize_w, vision_config), num_heads
@@ -159,6 +169,10 @@ class StreamEncoder:
             self.resize_w,
             jnp.asarray(images, dtype=jnp.float32),
         )
+
+    def patches(self, images: np.ndarray) -> jax.Array:
+        """[0, 1] の画像 (n, 3, H, W) の、ビジョンタワーに入れるパッチ。"""
+        return self._patchify(self.resize_h, self.resize_w, jnp.asarray(images, dtype=jnp.float32))
 
     def _reset_stream(self) -> None:
         """エピソードの流れを空にする。"""
@@ -222,12 +236,27 @@ class StreamEncoder:
         positions: np.ndarray,
         write_slots: np.ndarray,
         key_valid: np.ndarray,
-    ) -> jax.Array:
+    ) -> tuple[jax.Array, dict]:
+        """凍結した層を読んだ出力と、LoRA 付きの full attention の層が読む RoPE の cos、sin と KV を書く
+        スロットと生きているスロット。"""
         length = len(ids)
         L = pad_length(length)
         pad = L - length
         cos, sin = qwen.text_rope_tables(positions, self.text_config)
         rot = cos.shape[-1]
+        stream = {
+            "cos": jnp.asarray(
+                np.concatenate([cos, np.ones((pad, rot), np.float32)]), dtype=jnp.bfloat16
+            ),
+            "sin": jnp.asarray(
+                np.concatenate([sin, np.zeros((pad, rot), np.float32)]), dtype=jnp.bfloat16
+            ),
+            # 詰め物はスロットの外（capacity）に書き、捨てる
+            "write_index": jnp.asarray(
+                np.concatenate([write_slots, np.full(pad, self.capacity)]).astype(np.int32)
+            ),
+            "key_valid": jnp.asarray(key_valid),
+        }
         out, self.state = self._read(
             self.weights["text"],
             self.state,
@@ -236,17 +265,12 @@ class StreamEncoder:
             image_tokens,
             jnp.asarray(np.arange(L) < length),
             jnp.asarray(length, dtype=jnp.int32),
-            jnp.asarray(np.concatenate([cos, np.ones((pad, rot), np.float32)]), dtype=jnp.bfloat16),
-            jnp.asarray(
-                np.concatenate([sin, np.zeros((pad, rot), np.float32)]), dtype=jnp.bfloat16
-            ),
-            # 詰め物はスロットの外（capacity）に書き、捨てる
-            jnp.asarray(
-                np.concatenate([write_slots, np.full(pad, self.capacity)]).astype(np.int32)
-            ),
-            jnp.asarray(key_valid),
+            stream["cos"],
+            stream["sin"],
+            stream["write_index"],
+            stream["key_valid"],
         )
-        return out
+        return out, stream
 
     def represent(
         self,
@@ -256,11 +280,13 @@ class StreamEncoder:
         reward: float,
         instruction: str,
         reset_state: bool,
-    ) -> tuple[jax.Array, np.ndarray, int]:
+    ) -> tuple[jax.Array, np.ndarray, int, dict, jax.Array]:
         """[0, 1] の画像 (3, H, W) の並びと文を流れに積んで読む。``instruction`` はこのステップの文の前に
         そのまま付ける。``lora_start`` がなければ画像のトークンの表現 (num_positions, hidden_size)、あれば
         LoRA 付きの最も下の層の入力 (L, hidden_size)（L は詰め物をした長さ）を返す。あわせて詰め物つきの
-        列での画像のトークンの位置と、このステップの詰め物でないトークンの数を返す。"""
+        列での画像のトークンの位置、このステップの詰め物でないトークンの数、LoRA 付きの full attention の
+        層が読むもの（``_call`` を参照）、``lora_vision`` ならビジョンタワーに入れるパッチ（そうでなければ
+        幅 0 の配列）を返す。"""
         assert len(images) == len(self.grid_hw), (len(images), len(self.grid_hw))
         if reset_state:
             self._reset_stream()
@@ -269,10 +295,16 @@ class StreamEncoder:
         assert length <= self.capacity, (length, self.capacity)
         positions = self._positions(image, self.next_position)
         self.next_position = int(positions.max()) + 1
-        image_tokens = self.vision(np.stack(images))
+        if self.lora_vision:
+            # 画像のトークンは LoRA 付きのビジョンタワーで作って、LoRA 付きの層の入力に入れる
+            patches = self.patches(np.stack(images))
+            image_tokens = jnp.zeros((self.num_positions, self.hidden_size), jnp.bfloat16)
+        else:
+            patches = jnp.zeros((0,))
+            image_tokens = self.vision(np.stack(images))
         # 直前までの stream_window_tokens 個のトークンを読んでから、最も古いものの上にこのステップの分を書く
         ring = (self.tokens_written + np.arange(length)) % self.capacity
         key_valid = np.arange(self.capacity) < self.tokens_written
-        out = self._call(ids, image, image_tokens, positions, ring, key_valid)
+        out, stream = self._call(ids, image, image_tokens, positions, ring, key_valid)
         self.tokens_written += length
-        return out, np.nonzero(image)[0], length
+        return out, np.nonzero(image)[0], length, stream, patches
