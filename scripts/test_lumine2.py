@@ -17,11 +17,19 @@ true なら、``train_levels`` のアリーナをステージとするライフ�
         lumine2.life_game=true 'env_factory.train_levels=["01"]'
 """
 
+import os
+
+# キャッシュの続きに画面を読ませるときはマスクがあり、transformers の SDPA は既定でキャッシュの
+# K と V を GQA のヘッド数ぶん複製する（force_thinking_turns の上限まで積むと1層で 2GB 近い）。
+# 複製せずに enable_gqa で計算させる（PyTorch 2.15 ではマスクがあっても省メモリのカーネルで動き、
+# 結果は変わらない）。積むほど大きな確保が続くので、断片化で落ちないように expandable_segments も使う
+os.environ["TRANSFORMERS_SDPA_FORCE_GQA"] = "1"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
 from vla_streaming_rl.script_setup import setup_runtime
 
 setup_runtime()
 
-import os
 from collections import Counter
 from pathlib import Path
 
