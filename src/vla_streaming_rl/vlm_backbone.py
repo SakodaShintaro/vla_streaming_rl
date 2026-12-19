@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: MIT
 import torch
 from torch import nn
-from transformers import AutoModelForImageTextToText, AutoProcessor
+from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
 
 
-def load_model(model_id: str, device: torch.device) -> tuple[nn.Module, AutoProcessor]:
-    """Load Qwen3.5 model and processor."""
+def load_model(
+    model_id: str, device: torch.device, load_in_4bit: bool
+) -> tuple[nn.Module, AutoProcessor]:
+    """Load Qwen3.5 model and processor. ``load_in_4bit`` は線形層の重みを 4 ビットで持つ。"""
 
+    quantization = BitsAndBytesConfig(
+        load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16
+    )
     model = AutoModelForImageTextToText.from_pretrained(
         model_id,
         dtype=torch.bfloat16,
@@ -17,6 +22,7 @@ def load_model(model_id: str, device: torch.device) -> tuple[nn.Module, AutoProc
         # 中身が変わる）。ストリーミングの 1 ステップも速くならなかったので、差し替えは止めて、
         # 手元の fla と transformers の torch の実装で計算する
         use_kernels=False,
+        quantization_config=(None, quantization)[load_in_4bit],
     )
     processor = AutoProcessor.from_pretrained(model_id, device_map=device)
 

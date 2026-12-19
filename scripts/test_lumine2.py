@@ -109,6 +109,8 @@ def main(args: DictConfig) -> None:
         hud=args.lumine2.hud,
         result_screen=args.lumine2.result_screen,
         life_game=life_game,
+        key_throttle=args.lumine2.key_throttle,
+        load_in_4bit=args.lumine2.load_in_4bit,
     )
     render = disable_render_if_headless(args.render)
     if life_game:

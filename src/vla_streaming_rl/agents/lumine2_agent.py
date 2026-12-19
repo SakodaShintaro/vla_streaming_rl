@@ -104,6 +104,8 @@ class Lumine2Agent:
         hud: bool,
         result_screen: bool,
         life_game: bool,
+        key_throttle: float,
+        load_in_4bit: bool,
     ) -> None:
         assert action_space.shape == (2,), action_space.shape
         # 思考なしのターンがこの数だけ続く前に思考させる
@@ -113,7 +115,10 @@ class Lumine2Agent:
         assert idle_thinking_turns >= 1, idle_thinking_turns
         self.idle_thinking_turns = idle_thinking_turns
         self.device = torch.device("cuda")
-        self.vlm, self.processor = load_model(model_id, self.device)
+        # W か S を押し続けたときの前進・後退の強さ
+        assert 0.0 < key_throttle <= 1.0, key_throttle
+        self.key_throttle = key_throttle
+        self.vlm, self.processor = load_model(model_id, self.device, load_in_4bit)
         self.vlm.eval().requires_grad_(False)
         self.result_screen = result_screen
         self.life_game = life_game
@@ -255,7 +260,9 @@ class Lumine2Agent:
         W と S は前進と後退、D と A とマウスの横の移動は右と左の旋回。"""
         chunks = [chunk.split() for chunk in keys.split("<|action_sep|>")[1:]]
         chunks += [[]] * (self.KEY_CHUNKS - len(chunks))
-        forward = [float("W" in chunk) - float("S" in chunk) for chunk in chunks]
+        forward = [
+            (float("W" in chunk) - float("S" in chunk)) * self.key_throttle for chunk in chunks
+        ]
         turn = [
             float("D" in chunk) - float("A" in chunk) + dx / self.MOUSE_FULL_TURN
             for chunk in chunks

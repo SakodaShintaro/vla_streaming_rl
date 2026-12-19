@@ -651,7 +651,7 @@ def check_lora(steps: int) -> None:
     torch.set_float32_matmul_precision("highest")
     jax.config.update("jax_default_matmul_precision", "highest")
     cfg = compose_config(["agent=off_policy", "env=car_racing"])
-    vlm, _ = load_model(model_id=cfg.vla.model_id, device=torch.device("cuda"))
+    vlm, _ = load_model(model_id=cfg.vla.model_id, device=torch.device("cuda"), load_in_4bit=False)
     index = 20
     hf_layer = vlm.model.language_model.layers[index]
     rank, alpha = cfg.vla.gdn_lora_rank, cfg.vla.gdn_lora_alpha

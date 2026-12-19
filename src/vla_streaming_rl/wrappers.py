@@ -342,14 +342,16 @@ class GameScreenWrapper(gym.Wrapper):
     """
 
     # 画面の形ごとの (観測から切り出す行の範囲（高さに対する割合）, 拡大した後の (幅, 高さ),
-    # 左右それぞれに足す幅)。足す部分は黒で埋める。
+    # 左右それぞれに足す幅, 足す部分の埋め方)。
     # square は観測のまま。ほかは学習に使われた 1280x720 にそろえる。stretch は全体を横に
-    # 引き伸ばす。crop は中央の 16:9 の帯を拡大する。pad は全体を 720x720 に拡大して左右を埋める
+    # 引き伸ばす。crop は中央の 16:9 の帯を拡大する。pad は全体を 720x720 に拡大して、左右を端の
+    # 画素の複製で埋める。pad_black は左右を黒で埋める
     SCREENS = {
-        "square": ((0.0, 1.0), None, 0),
-        "stretch": ((0.0, 1.0), (1280, 720), 0),
-        "crop": ((7 / 32, 25 / 32), (1280, 720), 0),
-        "pad": ((0.0, 1.0), (720, 720), 280),
+        "square": ((0.0, 1.0), None, 0, cv2.BORDER_CONSTANT),
+        "stretch": ((0.0, 1.0), (1280, 720), 0, cv2.BORDER_CONSTANT),
+        "crop": ((7 / 32, 25 / 32), (1280, 720), 0, cv2.BORDER_CONSTANT),
+        "pad": ((0.0, 1.0), (720, 720), 280, cv2.BORDER_REPLICATE),
+        "pad_black": ((0.0, 1.0), (720, 720), 280, cv2.BORDER_CONSTANT),
     }
     # 上端に書く状態の行（ライフ制でないとき, ライフ制のとき）
     STATUS = (
@@ -368,7 +370,7 @@ class GameScreenWrapper(gym.Wrapper):
         self.result_screen = result_screen
         self.life_game = life_game
         height, width = env.observation_space["image"].shape[1:]
-        rows, size, self.border = self.SCREENS[screen]
+        rows, size, self.border, self.fill = self.SCREENS[screen]
         self.rows = [round(height * row) for row in rows]
         self.size = (width, height) if size is None else size
         spaces = dict(env.observation_space.spaces)
@@ -413,7 +415,7 @@ class GameScreenWrapper(gym.Wrapper):
             frame[self.rows[0] : self.rows[1]], self.size, interpolation=cv2.INTER_CUBIC
         )
         frame = cv2.copyMakeBorder(
-            frame, 0, 0, self.border, self.border, cv2.BORDER_CONSTANT, value=(0, 0, 0)
+            frame, 0, 0, self.border, self.border, self.fill, value=(0, 0, 0)
         )
         height = frame.shape[0]
         status = self.STATUS[self.life_game].format(

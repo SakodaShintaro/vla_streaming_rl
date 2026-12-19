@@ -57,6 +57,7 @@ dependencies = [
     "pre-commit>=4.6.0",
     "jax[cuda13]>=0.12.1",
     "optax>=0.2.9",
+    "bitsandbytes>=0.50.2",
 ]
 
 [build-system]
