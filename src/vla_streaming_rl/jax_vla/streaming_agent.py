@@ -17,6 +17,7 @@ import numpy as np
 
 from vla_streaming_rl.agents.step_result import StepResult
 from vla_streaming_rl.jax_vla.encoder import IM_START
+from vla_streaming_rl.jax_vla.pose import POSE_DIM, absolute_pose, relative_pose
 from vla_streaming_rl.jax_vla.streaming_ac_network import StreamingACNetwork
 from vla_streaming_rl.jax_vla.streaming_pathwise_network import StreamingPathwiseNetwork
 from vla_streaming_rl.reward_scaler import TraceRewardScaler
@@ -34,8 +35,14 @@ class StreamingAgent:
         use_done: bool,
         reset_on_episode_end: bool,
         instruction: str,
+        pose_position_scale: float | None,
     ) -> None:
+        """``pose_position_scale`` が None でなければ、毎ステップ info から始めの姿勢に対する相対姿勢を
+        作って遷移に入れる（補助損失の教師）。None なら 0 を入れる。"""
         self.network = network
+        self.pose_position_scale = pose_position_scale
+        # エピソードの始めの姿勢 (x, z, yaw)
+        self.initial_pose: tuple[float, float, float] | None = None
         self.image_names = image_names
         self.instruction = instruction
         self.use_done = use_done
@@ -57,6 +64,7 @@ class StreamingAgent:
             "samples": np.zeros((2, *action_space.shape), dtype=np.float32),
             "rewards": np.zeros((2, 1), dtype=np.float32),
             "scalar_obs": np.zeros((2, SCALAR_OBS_DIM), dtype=np.float32),
+            "pose": np.zeros((2, POSE_DIM), dtype=np.float32),
         }
         self.prev_action = np.zeros(action_space.shape, dtype=np.float32)
         # prev_action を選んだときの方策のサンプル（行動の範囲に切り詰める前）
@@ -168,6 +176,14 @@ class StreamingAgent:
             "processed_reward": scaled_reward,
         }
 
+        if self.pose_position_scale is None:
+            pose = np.zeros(POSE_DIM, dtype=np.float32)
+        else:
+            current_pose = absolute_pose(info)
+            if episode_start:
+                self.initial_pose = current_pose
+            pose = relative_pose(self.initial_pose, current_pose, self.pose_position_scale)
+
         images = [obs[name] for name in self.image_names]
         scalar_obs = read_scalar_obs(obs)
         normalized_action = self._normalized(self.prev_action)
@@ -189,5 +205,6 @@ class StreamingAgent:
                 [self.window["rewards"][1], np.array([scaled_reward], dtype=np.float32)]
             ),
             "scalar_obs": np.stack([self.window["scalar_obs"][1], scalar_obs]),
+            "pose": np.stack([self.window["pose"][1], pose]),
         }
         return metrics

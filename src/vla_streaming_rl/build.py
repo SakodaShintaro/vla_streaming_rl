@@ -35,6 +35,8 @@ def _streaming_agent(
         use_done=args.use_done,
         reset_on_episode_end=args.reset_on_episode_end,
         instruction=_instruction(env, args),
+        # 相対姿勢の補助損失の教師は、使うときだけ info から作る
+        pose_position_scale=float(args.pose_aux_position_scale) if args.pose_aux else None,
     )
 
 

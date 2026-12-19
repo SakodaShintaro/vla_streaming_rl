@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 from omegaconf import DictConfig
 
-from vla_streaming_rl.jax_vla import heads, nn
+from vla_streaming_rl.jax_vla import heads, nn, pose
 from vla_streaming_rl.jax_vla.head_config import prediction_config, value_config
 from vla_streaming_rl.jax_vla.vlm_reader import VLMReader, init_encoder, lora_image, to_state
 
@@ -52,6 +52,7 @@ def head_config(args: DictConfig, action_dim: int) -> dict:
         "mixer_layers": args.vla.token_mixer_layers,
         "mixer_heads": args.vla.token_mixer_heads,
         "mixer_layer_scale_init": float(args.vla.token_mixer_layer_scale_init),
+        **pose.pose_config(args),
         # 学習モードか（入力の正規化の統計を、読むたびに進めるか）
         "training": True,
     }
@@ -91,6 +92,12 @@ class StreamingPathwiseNetwork(VLMReader):
             ),
             "prediction": prediction,
         }
+        if cfg["pose_aux"]:
+            # 補助ヘッドがないときに乱数の流れを変えないように、使うときだけ鍵を分ける
+            k_pose, self.key = jax.random.split(self.key)
+            self.params["pose"] = pose.init_pose_head(
+                k_pose, self.state_dim, args.pose_aux_hidden_dim
+            )
         # 勾配では学習しないが学習中に変わる、ヘッドの状態と、VLM の出す表現の通算の平均と分散
         self.stats = {
             "policy": policy_stats,
@@ -162,10 +169,13 @@ class StreamingPathwiseNetwork(VLMReader):
         critic = {k: self.params[k] for k in CRITIC_KEYS}
         if self.use_lora_gdn:
             critic["lora"] = self.lora
-        return {
+        opt_state = {
             "critic": nn.init_streaming_optimizer(critic),
             "actor": nn.init_streaming_optimizer({k: self.params[k] for k in ACTOR_KEYS}),
         }
+        if self.cfg["pose_aux"]:
+            opt_state["pose"] = pose.init_pose_optimizer(self.params)
+        return opt_state
 
     def make_learn(self):
         """jit した学習の 1 回の更新。``transition`` は前のティックと今のティックの 2 行（表現 ``obs``
@@ -208,9 +218,11 @@ class StreamingPathwiseNetwork(VLMReader):
                 q, value_stats = heads.gamma_values(
                     critic["value"], stats["value"], value_state, action[:, None], cfg
                 )
-                return q[0, 0], (state, value_stats)
+                return q[0, 0], (state, sg(image), value_stats)
 
-            (q, (state, value_stats)), q_grads = jax.value_and_grad(q_fn, has_aux=True)(critic)
+            (q, (state, image, value_stats)), q_grads = jax.value_and_grad(q_fn, has_aux=True)(
+                critic
+            )
             state = sg(state)
             next_state = sg(state_of(params["encoder"], stats, transition["obs"][1], transition, 1))
             next_q, value_stats = heads.gamma_values(
@@ -248,6 +260,16 @@ class StreamingPathwiseNetwork(VLMReader):
 
             actor = {k: params[k] for k in ACTOR_KEYS}
             actor_grads, (info, intrinsic, new_stats) = jax.grad(actor_fn, has_aux=True)(actor)
+
+            pose_info = {}
+            if cfg["pose_aux"]:
+                # 前のティックの観測の状態から、そのときの相対姿勢を回帰する
+                pose_grads, pose_info = pose.pose_grads(
+                    params,
+                    lambda encoder: state_of(encoder, stats, image, transition, 0),
+                    transition["pose"][0],
+                    cfg,
+                )
             # 内発報酬は遷移の報酬に足す。TD の目標にだけ入り、観測の文には入らない
             reward = transition["rewards"][1, 0] + sg(intrinsic)[0]
             target = reward + (1 - transition["done"]) * cfg["gamma"] * next_q[0, 0]
@@ -278,9 +300,17 @@ class StreamingPathwiseNetwork(VLMReader):
             )
             if use_lora_gdn:
                 lora = trained["lora"]
-            new_params = {**actor, **{k: trained[k] for k in CRITIC_KEYS}}
+            # 補助ヘッドは TD では更新しないので、params の値から始める
+            new_params = {**params, **actor, **{k: trained[k] for k in CRITIC_KEYS}}
+            new_opt_state = {"critic": critic_opt, "actor": actor_opt}
+            # 補助損失の勾配（更新前の重みで取ったもの）を、TD で更新した後の重みに足す
+            if cfg["pose_aux"]:
+                new_params, new_opt_state["pose"] = pose.apply_pose_grads(
+                    new_params, pose_grads, opt_state["pose"], cfg
+                )
             info = {
                 **info,
+                **pose_info,
                 "delta": delta,
                 "td_error_abs": jnp.abs(delta),
                 "curr_critic_value": q,
@@ -288,7 +318,6 @@ class StreamingPathwiseNetwork(VLMReader):
                 "trace_norm": nn.global_norm(critic_opt["trace"]),
             }
             info = {f"losses/{k}": v for k, v in info.items()}
-            new_opt_state = {"critic": critic_opt, "actor": actor_opt}
             return new_params, lora, new_opt_state, sg(new_stats), info
 
         # パラメータと最適化器の状態と統計はその場で書き換える。LoRA は前のティックの読みが同じ配列を

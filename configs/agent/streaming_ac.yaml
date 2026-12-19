@@ -18,3 +18,12 @@ optimizer_retention: 0.99995
 # Stream-X の SparseInit: 方策と価値ヘッドの線形写像の重みのうち、初期化で 0 にする割合（層ごとの割合は
 # 入出力の幅で配る）
 erk_sparsity: 0.95
+# 補助損失: エピソードの始めの位置と向きから見た今の相対位置（前方・右方向、pose_aux_position_scale で割る）と
+# 相対向き（sin, cos）を、エンコーダが作る状態から小さな MLP で回帰し、その勾配でエンコーダも学ぶ。教師は env の
+# info の agent_xyz と agent_rotation（Animal-AI だけが出す）
+pose_aux: false
+# 補助損失の更新の学習率（勾配の符号つきの正規化で、1 回の変位は要素ごとにこの値以下）
+pose_aux_lr: 1e-4
+pose_aux_hidden_dim: 256
+# 相対位置を割る長さ（Animal-AI のアリーナは 40 x 40）
+pose_aux_position_scale: 10.0
