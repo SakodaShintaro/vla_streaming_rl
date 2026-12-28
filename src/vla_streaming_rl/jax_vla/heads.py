@@ -397,9 +397,15 @@ def gaussian_sample(p: dict, key: jax.Array, state: jax.Array) -> jax.Array:
 
 
 def gaussian_log_prob(p: dict, state: jax.Array, sample: jax.Array):
-    """方策のサンプル (B, action_dim) の対数密度 (B,)、分布のエントロピー (B,)（どちらも定数の項を除く）、記録。"""
+    """方策のサンプル (B, action_dim) を [-1, 1] に切り詰めて実行した行動の対数尤度 (B,)、分布のエントロピー
+    (B,)（定数の項を除く）、記録。範囲の中のサンプルは対数密度で、範囲の外のサンプルは実行する行動が
+    端の値になるので、端より外に出る確率の対数にする（Clipped Action Policy Gradient）。範囲の外では実行する
+    行動がサンプルによらないので、対数密度のままだと、その勾配は結果と関係のない雑音になる。"""
     mean, std = gaussian_distribution(p, state)
-    log_prob = (-0.5 * ((sample - mean) / std) ** 2 - jnp.log(std)).sum(-1)
+    density = -0.5 * ((sample - mean) / std) ** 2 - jnp.log(std) - 0.5 * jnp.log(2 * jnp.pi)
+    above = jax.scipy.special.log_ndtr((mean - 1.0) / std)
+    below = jax.scipy.special.log_ndtr((-1.0 - mean) / std)
+    log_prob = jnp.where(sample >= 1.0, above, jnp.where(sample <= -1.0, below, density)).sum(-1)
     entropy = jnp.log(std).sum(-1)
     info = {
         "log_prob": log_prob.mean(),
