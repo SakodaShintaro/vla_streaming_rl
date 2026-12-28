@@ -69,7 +69,6 @@ def lora_image(const: dict, lora: list, scale: float, inputs: dict) -> jax.Array
     """LoRA 付きの GDN の層を、残した入力・状態から読み直した画像のトークンの出力 (P, hidden)。"""
     y, _ = lora_gdn.stack_forward(
         const["bases"],
-        const["frozen"],
         lora,
         scale,
         inputs["x"],
@@ -119,10 +118,10 @@ class VLMReader:
             heads.gamma_features(float(args.gamma), [float(g) for g in args.multi_gammas])
         )
 
-        # LoRA 付きの GDN の層の元の重み（凍結）、凍結した A、学習する LoRA
+        # LoRA 付きの GDN の層の元の重み（凍結）と、学習する LoRA
         self.lora_scale = vla.gdn_lora_alpha / vla.gdn_lora_rank
         self.lora: list[dict] = []
-        self.const = {"bases": [], "frozen": []}
+        self.const = {"bases": []}
         if self.use_lora_gdn:
             layers = self.encoder.weights["text"]["layers"]
             for index, key in zip(
@@ -132,10 +131,8 @@ class VLMReader:
             ):
                 assert qwen.is_gdn(index), index
                 base = lora_gdn.load_base(layers[index])
-                lora, frozen = lora_gdn.init_lora(key, base, vla.gdn_lora_rank)
                 self.const["bases"].append(base)
-                self.const["frozen"].append(frozen)
-                self.lora.append(lora)
+                self.lora.append(lora_gdn.init_lora(key, base, vla.gdn_lora_rank))
             self._reset_gdn()
         # 前のティックの LoRA 付きの層の読み（streaming の勾配を取り直すのに使う）
         self.previous_inputs: dict | None = None
@@ -153,7 +150,7 @@ class VLMReader:
 
     def _lora_represent_impl(self, const, lora, x, valid, length, states, image_positions):
         y, next_states = lora_gdn.stack_forward(
-            const["bases"], const["frozen"], lora, self.lora_scale, x, valid, length, states
+            const["bases"], lora, self.lora_scale, x, valid, length, states
         )
         return y[image_positions], next_states
 

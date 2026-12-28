@@ -640,7 +640,7 @@ def check_heads(overrides: list[str]) -> None:
 
 
 def check_lora(steps: int) -> None:
-    """LoRA 付きの GDN の層 1 つを、長さの違うステップで読み続け、出力・状態・LoRA の B の勾配を
+    """LoRA 付きの GDN の層 1 つを、長さの違うステップで読み続け、出力・状態・LoRA の勾配を
     LoRAGDNLayer と比べる。"""
     from jax_vla_reference.lora_gdn import LORA_TARGETS, LoRAGDNLayer
 
@@ -678,11 +678,8 @@ def check_lora(steps: int) -> None:
         "down": to_jax(hf_layer.mlp.down_proj.weight),
     }
     base = lora_gdn.load_base(tw_layer)
-    frozen = {t: to_jax(layer.lora_A_weight(t)) for t in lora_gdn.RECURRENT_TARGETS}
     params = {
-        "A": {
-            t: to_jax(layer.lora_A[t]) for t in LORA_TARGETS if t not in lora_gdn.RECURRENT_TARGETS
-        },
+        "A": {t: to_jax(layer.lora_A[t]) for t in LORA_TARGETS},
         "B": {t: to_jax(layer.lora_B[t]) for t in LORA_TARGETS},
     }
     scale = alpha / rank
@@ -691,7 +688,7 @@ def check_lora(steps: int) -> None:
     h_t = torch.zeros(1, *h.shape, device="cuda")
 
     def jax_step(params, S, h, x, valid, length):
-        return lora_gdn.forward(base, frozen, params, scale, x, valid, length, S, h)
+        return lora_gdn.forward(base, params, scale, x, valid, length, S, h)
 
     def jax_loss(params, S, h, x, valid, length, w):
         y = jax_step(params, S, h, x, valid, length)[0]
@@ -721,11 +718,12 @@ def check_lora(steps: int) -> None:
         report("state S", S_t[0].cpu().numpy(), np.asarray(S))
         report("conv inputs h", h_t[0].cpu().numpy(), np.asarray(h))
         for target in LORA_TARGETS:
-            report(
-                f"grad B {target}",
-                layer.lora_B[target].grad.cpu().numpy(),
-                np.asarray(grads["B"][target]),
-            )
+            for name, weights in (("A", layer.lora_A), ("B", layer.lora_B)):
+                report(
+                    f"grad {name} {target}",
+                    weights[target].grad.cpu().numpy(),
+                    np.asarray(grads[name][target]),
+                )
 
 
 def main():

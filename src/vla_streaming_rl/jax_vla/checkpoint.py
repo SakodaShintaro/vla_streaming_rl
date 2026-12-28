@@ -23,11 +23,9 @@ Agent = OffPolicyAgent | StreamingAgent
 
 
 def _weights(network: Network) -> dict:
-    # 凍結した LoRA の A は初期化の乱数なので、学習した B と一緒に残す
     return {
         "params": network.params,
         "lora": network.lora,
-        "lora_frozen": network.const["frozen"],
         "stats": network.stats,
     }
 
@@ -43,12 +41,16 @@ def load_checkpoint_weights(checkpoint_path: Path, network: Network) -> None:
     """checkpoint.pt を読む。木の形が今のネットワークと違えば jax.tree.map が落ちる。"""
     with open(checkpoint_path, "rb") as f:
         saved = pickle.load(f)
+    # 以前の形式は、凍結した LoRA の A を別に持つ。LoRA のないもの（空）だけ読める
+    if "lora_frozen" in saved:
+        assert saved.pop("lora_frozen") == [], (
+            "LoRA の A を凍結していたときのチェックポイントは読めない"
+        )
     loaded = jax.tree.map(
         lambda current, value: jnp.asarray(value, dtype=current.dtype), _weights(network), saved
     )
     network.params = loaded["params"]
     network.lora = loaded["lora"]
-    network.const["frozen"] = loaded["lora_frozen"]
     network.stats = loaded["stats"]
     print(f"Loaded {len(jax.tree.leaves(saved))} weight arrays from {checkpoint_path}")
 

@@ -23,8 +23,6 @@ from torch import nn
 
 # LoRA を付ける射影（層のすべての線形写像）
 LORA_TARGETS = ("q", "k", "v", "z", "a", "b", "out", "gate", "up", "down")
-# 再帰状態 S に直接入る射影。A を凍結し（LoRA-FA）、B だけを学習する
-RECURRENT_TARGETS = ("k", "v", "a", "b")
 
 
 def zc_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -118,10 +116,7 @@ class LoRAGDNLayer(nn.Module):
             out_features, in_features = target_weights[target].shape
             bound = in_features**-0.5
             A = torch.empty(lora_rank, in_features, device=device).uniform_(-bound, bound)
-            if target in RECURRENT_TARGETS:
-                self.register_buffer(f"lora_A_frozen_{target}", A)
-            else:
-                self.lora_A[target] = nn.Parameter(A)
+            self.lora_A[target] = nn.Parameter(A)
             self.lora_B[target] = nn.Parameter(torch.zeros(out_features, lora_rank, device=device))
 
     def recurrent_size(self) -> int:
@@ -131,8 +126,6 @@ class LoRAGDNLayer(nn.Module):
         )
 
     def lora_A_weight(self, target: str) -> torch.Tensor:
-        if target in RECURRENT_TARGETS:
-            return self.get_buffer(f"lora_A_frozen_{target}")
         return self._lora(self.lora_A[target])
 
     def lora_B_weight(self, target: str) -> torch.Tensor:

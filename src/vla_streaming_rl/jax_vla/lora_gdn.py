@@ -6,8 +6,7 @@ scripts/jax_vla_reference/lora_gdn.py の ``LoRAGDNLayer`` の ``streaming`` の
 バッチは 1 で、トークンの軸を先頭に持つ。LoRA の勾配は 1 ステップの中だけを通り、前のステップから
 持ち越した状態で切る。
 
-パラメータは層ごとに ``{"A": {target: (rank, in)}, "B": {target: (out, rank)}}``。再帰に入る射影
-（k, v, a, b）の A は学習せず、``frozen`` に置く。
+パラメータは層ごとに ``{"A": {target: (rank, in)}, "B": {target: (out, rank)}}``で、どちらも学習する。
 """
 
 import jax
@@ -17,7 +16,6 @@ import numpy as np
 from vla_streaming_rl.jax_vla import qwen
 
 LORA_TARGETS = ("q", "k", "v", "z", "a", "b", "out", "gate", "up", "down")
-RECURRENT_TARGETS = ("k", "v", "a", "b")
 
 
 def load_base(tw_layer: dict) -> dict:
@@ -58,22 +56,16 @@ def dims(base: dict) -> tuple[int, int, int, int, int]:
     )
 
 
-def init_lora(key: jax.Array, base: dict, rank: int) -> tuple[dict, dict]:
-    """LoRA の初期値（学習するもの）と、再帰に入る射影の凍結した A。A は一様乱数
-    U(-1/sqrt(in), 1/sqrt(in))、B は 0 で始め、学習の始めは凍結した層と同じ。"""
+def init_lora(key: jax.Array, base: dict, rank: int) -> dict:
+    """LoRA の初期値。A は一様乱数 U(-1/sqrt(in), 1/sqrt(in))、B は 0 で始め、学習の始めは凍結した層と同じ。"""
     params = {"A": {}, "B": {}}
-    frozen = {}
     keys = jax.random.split(key, len(LORA_TARGETS))
     for target, k in zip(LORA_TARGETS, keys, strict=True):
         out_features, in_features = base[target].shape
         bound = in_features**-0.5
-        A = jax.random.uniform(k, (rank, in_features), jnp.float32, -bound, bound)
-        if target in RECURRENT_TARGETS:
-            frozen[target] = A
-        else:
-            params["A"][target] = A
+        params["A"][target] = jax.random.uniform(k, (rank, in_features), jnp.float32, -bound, bound)
         params["B"][target] = jnp.zeros((out_features, rank), jnp.float32)
-    return params, frozen
+    return params
 
 
 def init_state(base: dict) -> tuple[jax.Array, jax.Array]:
@@ -82,15 +74,9 @@ def init_state(base: dict) -> tuple[jax.Array, jax.Array]:
     return jnp.zeros((H, dk, dv), jnp.float32), jnp.zeros((cs - 1, D), jnp.float32)
 
 
-def lora_A(params: dict, frozen: dict, target: str) -> jax.Array:
-    return frozen[target] if target in RECURRENT_TARGETS else params["A"][target]
-
-
-def proj(
-    params: dict, frozen: dict, scale: float, target: str, weight: jax.Array, x: jax.Array
-) -> jax.Array:
+def proj(params: dict, scale: float, target: str, weight: jax.Array, x: jax.Array) -> jax.Array:
     """凍結した線形写像に LoRA の差分を足したもの。"""
-    return x @ weight.T + scale * (x @ lora_A(params, frozen, target).T) @ params["B"][target].T
+    return x @ weight.T + scale * (x @ params["A"][target].T) @ params["B"][target].T
 
 
 def zc_rms(x: jax.Array, w: jax.Array) -> jax.Array:
@@ -99,7 +85,6 @@ def zc_rms(x: jax.Array, w: jax.Array) -> jax.Array:
 
 def forward(
     base: dict,
-    frozen: dict,
     params: dict,
     scale: float,
     x: jax.Array,
@@ -116,37 +101,34 @@ def forward(
     sg = jax.lax.stop_gradient
     h = zc_rms(x, base["input_norm"])
     h_all = jnp.concatenate([sg(h_prev), h])  # (cs - 1 + L, D)
-    qkv_pre = jnp.concatenate(
-        [proj(params, frozen, scale, t, base[t], h_all) for t in ("q", "k", "v")], -1
-    )
+    qkv_pre = jnp.concatenate([proj(params, scale, t, base[t], h_all) for t in ("q", "k", "v")], -1)
     conv = sum(qkv_pre[w : w + L] * base["conv"][:, w] for w in range(cs))  # SiLU の前
     act = jax.nn.silu(conv)
     q = qwen.l2norm(act[:, : H * dk].reshape(L, H, dk)) * dk**-0.5
     k = qwen.l2norm(act[:, H * dk : 2 * H * dk].reshape(L, H, dk))
     v = act[:, 2 * H * dk :].reshape(L, H, dv)
-    beta = jax.nn.sigmoid(proj(params, frozen, scale, "b", base["b"], h))
-    a_pre = proj(params, frozen, scale, "a", base["a"], h) + base["dt_bias"]
+    beta = jax.nn.sigmoid(proj(params, scale, "b", base["b"], h))
+    a_pre = proj(params, scale, "a", base["a"], h) + base["dt_bias"]
     log_alpha = -jnp.exp(base["A_log"]) * jax.nn.softplus(a_pre)
     valid_e = valid[:, None]
     log_alpha = jnp.where(valid_e, log_alpha, 0.0)
     beta = jnp.where(valid_e, beta, 0.0)
     o, S_next = qwen.chunk_gdr(q, k, v, log_alpha, beta, sg(S_prev))
-    z = proj(params, frozen, scale, "z", base["z"], h).reshape(L, H, dv)
+    z = proj(params, scale, "z", base["z"], h).reshape(L, H, dv)
     o = o * jax.lax.rsqrt(jnp.mean(o * o, -1, keepdims=True) + qwen.RMS_EPS) * base["out_norm"]
     o = o * jax.nn.silu(z)
-    y = x + proj(params, frozen, scale, "out", base["out"], o.reshape(L, H * dv))
+    y = x + proj(params, scale, "out", base["out"], o.reshape(L, H * dv))
     post = zc_rms(y, base["post_norm"])
-    mlp = jax.nn.silu(proj(params, frozen, scale, "gate", base["gate"], post)) * proj(
-        params, frozen, scale, "up", base["up"], post
+    mlp = jax.nn.silu(proj(params, scale, "gate", base["gate"], post)) * proj(
+        params, scale, "up", base["up"], post
     )
-    y = y + proj(params, frozen, scale, "down", base["down"], mlp)
+    y = y + proj(params, scale, "down", base["down"], mlp)
     h_next = jax.lax.dynamic_slice_in_dim(h_all, length, cs - 1)
     return y, sg(S_next), sg(h_next)
 
 
 def stack_forward(
     bases: list[dict],
-    frozens: list[dict],
     params: list[dict],
     scale: float,
     x: jax.Array,
@@ -156,8 +138,8 @@ def stack_forward(
 ) -> tuple[jax.Array, list]:
     """LoRA 付きの層を下から順に読む。最も上の層の出力 (L, D) と、層ごとの次の (S, h) を返す。"""
     next_states = []
-    for base, frozen, p, (S, h) in zip(bases, frozens, params, states, strict=True):
-        x, S_next, h_next = forward(base, frozen, p, scale, x, valid, length, S, h)
+    for base, p, (S, h) in zip(bases, params, states, strict=True):
+        x, S_next, h_next = forward(base, p, scale, x, valid, length, S, h)
         next_states.append((S_next, h_next))
     return x, next_states
 
