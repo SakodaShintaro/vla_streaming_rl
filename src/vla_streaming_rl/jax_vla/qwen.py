@@ -14,6 +14,7 @@ transformers の Qwen3_5ForConditionalGeneration を bf16 で読んだときと�
   （fp32 で計算すると、位置が 10^6 を超えるあたりから速い周波数の角度がずれる）。
 """
 
+import dataclasses
 import glob
 import json
 import math
@@ -136,8 +137,27 @@ def load_weights(model_id: str, num_text_layers: int) -> dict:
 # ---------------------------------------------------------------- 共通の部品
 
 
-def mm(x: jax.Array, w: jax.Array) -> jax.Array:
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class LoraWeight:
+    """凍結した行列 ``base`` (out, in) に、LoRA の差分 scale * B A を足した重み。``mm`` に渡せる。"""
+
+    base: jax.Array
+    A: jax.Array
+    B: jax.Array
+    scale: jax.Array
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self.base.shape
+
+
+def mm(x: jax.Array, w: jax.Array | LoraWeight) -> jax.Array:
     """x @ w^T（nn.Linear と同じ向きの重み）。fp32 で積算して入力の dtype で返す。"""
+    if isinstance(w, LoraWeight):
+        delta = (x.astype(jnp.float32) @ w.A.T) @ w.B.T
+        y = jnp.matmul(x, w.base.T, preferred_element_type=jnp.float32) + w.scale * delta
+        return y.astype(x.dtype)
     return jnp.matmul(x, w.T, preferred_element_type=jnp.float32).astype(x.dtype)
 
 
@@ -554,3 +574,103 @@ def text_forward(
         new_state.update(updates)
         hidden.append(x)
     return hidden, new_state
+
+
+# ---------------------------------------------------------------- 言語モデルの区間の読み直し（学習用）
+
+
+# 区間の attention で、1 回に読むクエリのトークンの数。区間の長さはこの倍数にする
+QUERY_CHUNK = 256
+
+
+def segment_attention_layer(
+    d: dict,
+    cache_k: jax.Array,
+    cache_v: jax.Array,
+    x: jax.Array,
+    segment: dict,
+    text_config: dict,
+) -> jax.Array:
+    """full attention の層 1 つで、複数のティックのトークン x (L, D) をまとめて読む。``attention_layer`` で
+    1 ティックずつ読むのと同じ計算で、区間の中のキーと値にも勾配が流れる。
+
+    KV のスロットは区間の始めのもの。各クエリは、自分以前のトークンのうち、流れの中の通し番号が
+    ``first_visible`` 以上のもの（自分のティックの直前までの窓と、自分のティック）を読む。クエリを
+    ``QUERY_CHUNK`` 個ずつに分け、注意の重みは逆伝播で計算し直してメモリを抑える。"""
+    L = x.shape[0]
+    assert L % QUERY_CHUNK == 0, L
+    nq, nkv, hd = (
+        text_config["num_attention_heads"],
+        text_config["num_key_value_heads"],
+        text_config["head_dim"],
+    )
+    rot = segment["cos"].shape[-1]
+    h = zc_rms(x, d["ln_in"])
+    qg = mm(h, d["q"]).reshape(L, nq, 2 * hd)
+    q, gate = zc_rms(qg[..., :hd], d["qn"]), qg[..., hd:].reshape(L, nq * hd)
+    k = zc_rms(mm(h, d["k"]).reshape(L, nkv, hd), d["kn"])
+    v = mm(h, d["v"]).reshape(L, nkv, hd)
+    cos, sin = segment["cos"][:, None], segment["sin"][:, None]
+
+    def rope(t):
+        tr = t[..., :rot]
+        return jnp.concatenate([tr * cos + rotate_half(tr) * sin, t[..., rot:]], -1)
+
+    # ヘッドは、同じキーと値を読む nq / nkv 個ずつの組に分ける
+    q, k = rope(q).reshape(L, nkv, nq // nkv, hd), rope(k)
+    capacity = cache_k.shape[0]
+
+    @jax.checkpoint
+    def read(q, k, v, start):
+        def take(t):
+            return jax.lax.dynamic_slice_in_dim(t, start, QUERY_CHUNK)
+
+        chunk, first = take(q), take(segment["first_visible"])[:, None]
+
+        def scores(keys, visible):
+            s = jnp.einsum("qnrd,knd->nrqk", chunk, keys, preferred_element_type=jnp.float32)
+            return jnp.where(visible, s * hd**-0.5, -jnp.inf)
+
+        cache_visible = (segment["cache_index"] >= 0) & (segment["cache_index"] >= first)
+        order = jnp.arange(L)
+        visible = (order <= take(order)[:, None]) & (segment["token_index"] >= first)
+        # 詰め物のクエリはどのトークンも読まないと NaN になるので、自分だけは必ず読む
+        visible |= order == take(order)[:, None]
+        s = jnp.concatenate([scores(cache_k, cache_visible), scores(k, visible)], -1)
+        p = jax.nn.softmax(s, -1).astype(jnp.bfloat16)
+        return jnp.einsum("nrqk,knd->qnrd", p[..., :capacity], cache_v) + jnp.einsum(
+            "nrqk,knd->qnrd", p[..., capacity:], v
+        )
+
+    o = jax.lax.map(lambda start: read(q, k, v, start), jnp.arange(0, L, QUERY_CHUNK))
+    o = o.reshape(L, nq * hd)
+    o = (o.astype(jnp.float32) * jax.nn.sigmoid(gate.astype(jnp.float32))).astype(jnp.bfloat16)
+    return x + mm(o, d["o"])
+
+
+def segment_forward(
+    embed: jax.Array, layers: list[dict], state: dict, segment: dict, text_config: dict
+) -> jax.Array:
+    """複数のティックのトークンを、区間の始めの状態 ``state`` からまとめて読み、最後の層の出力の
+    画像のトークンの行 (画像のトークンの数, D) を fp32 で返す。重みと区間の中のトークンには勾配が流れ、
+    ``state`` より前には流れない。層ごとに、逆伝播で計算し直す。
+
+    ``segment`` の ids, cos, sin, valid, token_index, first_visible は (L, ...) で、詰め物は後ろに置く。
+    image_index, image_tokens は画像のトークンの位置と埋め込み。cache_index は KV のスロットごとの、
+    書かれているトークンの通し番号（空なら -1）。"""
+    x = embed[segment["ids"]]
+    x = x.at[segment["image_index"]].set(segment["image_tokens"].astype(x.dtype))
+    for index, d in enumerate(layers):
+
+        @jax.checkpoint
+        def layer(d, x, index=index):
+            if is_gdn(index):
+                x, _ = gdn_layer(d, state, index, x, segment["valid"], segment["length"])
+            else:
+                x = segment_attention_layer(
+                    d, state[f"k{index}"], state[f"v{index}"], x, segment, text_config
+                )
+            return mlp(d, x)
+
+        x = layer(d, x)
+    return x[segment["image_index"]].astype(jnp.float32)

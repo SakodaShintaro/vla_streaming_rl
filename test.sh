@@ -14,3 +14,6 @@ uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR}
 uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR} agent=streaming_ac env=animalai vla.use_lora_gdn=true
 uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR} agent=streaming_pathwise
 uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR} agent=streaming_pathwise vla.use_lora_gdn=true
+# 16 ティックの区間ごとに、言語モデルまで逆伝播して学ぶエージェント
+uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR} agent=segment_ac
+uv run python scripts/train.py exp_name=test debug=true result_dir=${RESULT_DIR} agent=segment_ac env=animalai lm_train=lora

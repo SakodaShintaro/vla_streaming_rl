@@ -8,6 +8,8 @@ from vla_streaming_rl.image_obs import image_obs_names
 from vla_streaming_rl.jax_vla.checkpoint import Agent, Network
 from vla_streaming_rl.jax_vla.off_policy_agent import OffPolicyAgent
 from vla_streaming_rl.jax_vla.off_policy_network import OffPolicyNetwork
+from vla_streaming_rl.jax_vla.segment_ac_agent import SegmentACAgent
+from vla_streaming_rl.jax_vla.segment_ac_network import SegmentACNetwork
 from vla_streaming_rl.jax_vla.streaming_ac_network import StreamingACNetwork
 from vla_streaming_rl.jax_vla.streaming_agent import StreamingAgent
 from vla_streaming_rl.jax_vla.streaming_pathwise_network import StreamingPathwiseNetwork
@@ -82,6 +84,19 @@ def build_all(env: Env, args: DictConfig) -> tuple[Network, Agent]:
     elif args.agent_type == "streaming_pathwise":
         network = StreamingPathwiseNetwork(**network_args)
         agent = _streaming_agent(env, args, image_names, network)
+    elif args.agent_type == "segment_ac":
+        # 学習の区間は、流れがエピソードの境目で切れないことを前提にする
+        assert not args.reset_on_episode_end
+        network = SegmentACNetwork(**network_args)
+        agent = SegmentACAgent(
+            action_space=env.action_space,
+            image_names=image_names,
+            network=network,
+            gamma=args.gamma,
+            use_done=args.use_done,
+            segment_ticks=args.segment_ticks,
+            instruction=_instruction(env, args),
+        )
     else:
         assert False, args.agent_type
     return network, agent

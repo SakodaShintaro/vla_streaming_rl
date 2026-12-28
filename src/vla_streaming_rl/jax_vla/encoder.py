@@ -168,6 +168,17 @@ class StreamEncoder:
         self.next_position = 0
         # これまでに KV に書いたトークンの数
         self.tokens_written = 0
+        self.latest_step: dict | None = None
+
+    def snapshot(self) -> dict:
+        """今の流れの状態の写し。読むたびに元の配列は書き換わるので、写しておく。``cache_index`` は KV の
+        スロットごとの、書かれているトークンの通し番号（空なら -1）。"""
+        last = self.tokens_written - 1
+        cache_index = last - (last - np.arange(self.capacity)) % self.capacity
+        return {
+            "state": jax.tree.map(jnp.copy, self.state),
+            "cache_index": np.maximum(cache_index, -1).astype(np.int32),
+        }
 
     def _step_text(self, scalar_obs: np.ndarray, prev_action: np.ndarray, reward: float) -> str:
         scalars = ", ".join(item for _, item in step_text_items(scalar_obs, prev_action, reward))
@@ -273,6 +284,14 @@ class StreamEncoder:
         # 直前までの stream_window_tokens 個のトークンを読んでから、最も古いものの上にこのステップの分を書く
         ring = (self.tokens_written + np.arange(length)) % self.capacity
         key_valid = np.arange(self.capacity) < self.tokens_written
+        # 学習で同じトークンを読み直すための、このステップの入力
+        self.latest_step = {
+            "ids": ids,
+            "image": image,
+            "positions": positions,
+            "image_tokens": image_tokens,
+            "tokens_before": self.tokens_written,
+        }
         out = self._call(ids, image, image_tokens, positions, ring, key_valid)
         self.tokens_written += length
         return out, np.nonzero(image)[0], length

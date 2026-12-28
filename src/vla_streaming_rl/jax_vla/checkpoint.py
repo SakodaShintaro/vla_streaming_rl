@@ -14,12 +14,14 @@ import numpy as np
 
 from vla_streaming_rl.jax_vla.off_policy_agent import OffPolicyAgent
 from vla_streaming_rl.jax_vla.off_policy_network import OffPolicyNetwork
+from vla_streaming_rl.jax_vla.segment_ac_agent import SegmentACAgent
+from vla_streaming_rl.jax_vla.segment_ac_network import SegmentACNetwork
 from vla_streaming_rl.jax_vla.streaming_ac_network import StreamingACNetwork
 from vla_streaming_rl.jax_vla.streaming_agent import StreamingAgent
 from vla_streaming_rl.jax_vla.streaming_pathwise_network import StreamingPathwiseNetwork
 
-Network = OffPolicyNetwork | StreamingACNetwork | StreamingPathwiseNetwork
-Agent = OffPolicyAgent | StreamingAgent
+Network = OffPolicyNetwork | StreamingACNetwork | StreamingPathwiseNetwork | SegmentACNetwork
+Agent = OffPolicyAgent | StreamingAgent | SegmentACAgent
 
 
 def _weights(network: Network) -> dict:
@@ -52,6 +54,8 @@ def load_checkpoint_weights(checkpoint_path: Path, network: Network) -> None:
     network.params = loaded["params"]
     network.lora = loaded["lora"]
     network.stats = loaded["stats"]
+    if isinstance(network, SegmentACNetwork):
+        network.sync_reader()
     print(f"Loaded {len(jax.tree.leaves(saved))} weight arrays from {checkpoint_path}")
 
 

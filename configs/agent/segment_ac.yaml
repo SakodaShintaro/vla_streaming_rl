@@ -1,0 +1,33 @@
+# @package _global_
+defaults:
+  - /policy_head: gaussian
+  - /value_head: mlp  # [mlp, hyperspherical]
+  - /vla: default
+  - _self_
+
+# この設定のエージェント（build.py が組み立てるネットワークとエージェントを選ぶ）
+agent_type: segment_ac
+# この数のティックを集めるごとに 1 回、その区間をまとめて逆伝播して更新する（区間は重ならない）
+segment_ticks: 16
+# 言語モデルの学習の仕方。full: 読む層の重みをすべて学ぶ。lora: 読む層の行列すべてに付けた LoRA だけを学ぶ
+# （ランクと alpha は vla.gdn_lora_rank と vla.gdn_lora_alpha）。ビジョンタワーと語の埋め込みは凍結する
+lm_train: full
+# 言語モデルの学習率。リプレイなしの相関の強い区間から学ぶので、ヘッドより 2 桁小さくする
+lm_lr: 1e-6
+# 状態を作る層とヘッドの学習率
+head_lr: 1e-4
+weight_decay: 0.01
+# 勾配のノルムの上限。言語モデルとヘッドは別々にクリップする
+max_grad_norm: 1.0
+# 区間の中の λ-return の λ
+return_lambda: 0.95
+critic_loss_weight: 0.5
+# 次のティックの画像の、凍結したビジョンタワーの特徴（座標ごとに標準化）を予測する損失
+prediction_loss_weight: 1.0
+prediction_width: 256
+prediction_block_num: 2
+prediction_heads: 4
+# 流れの状態（KV、GDN の状態、位置）を、エピソードをまたいで持ち越す
+reset_on_episode_end: false
+vla:
+  stream_window_tokens: 8192
