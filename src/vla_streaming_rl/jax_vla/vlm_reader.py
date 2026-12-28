@@ -2,7 +2,7 @@
 """凍結した VLM で観測を読む部分と、その表現をヘッドが読む状態にする関数。どのエージェントのネットワークも共有する。
 
 ``VLMReader`` は ``StreamEncoder`` と、``use_lora_gdn`` なら LoRA 付きの GDN の層を持つ。LoRA の勾配は前の
-ティックの読みについて取るので、前のティックの LoRA 付きの層の入力・状態・感度と、そのときの LoRA の重み
+ティックの読みについて取るので、前のティックの LoRA 付きの層の入力・状態と、そのときの LoRA の重み
 （1 回前の更新の重み）を残しておく。学習の中で ``lora_image`` で層を読み直すと、値は前のティックで読んだ
 ものと同じになる。
 """
@@ -66,8 +66,8 @@ def to_state(
 
 
 def lora_image(const: dict, lora: list, scale: float, inputs: dict) -> jax.Array:
-    """LoRA 付きの GDN の層を、残した入力・状態・感度から読み直した画像のトークンの出力 (P, hidden)。"""
-    y, _, _ = lora_gdn.stack_forward(
+    """LoRA 付きの GDN の層を、残した入力・状態から読み直した画像のトークンの出力 (P, hidden)。"""
+    y, _ = lora_gdn.stack_forward(
         const["bases"],
         const["frozen"],
         lora,
@@ -76,7 +76,6 @@ def lora_image(const: dict, lora: list, scale: float, inputs: dict) -> jax.Array
         inputs["valid"],
         inputs["length"],
         inputs["states"],
-        inputs["traces"],
     )
     return y[inputs["image_positions"]]
 
@@ -85,7 +84,7 @@ class VLMReader:
     """観測を流れに積んで画像のトークンの表現を返す。ヘッドのパラメータと学習は、継承するネットワークが持つ。
 
     ``represent`` は画像のトークンの表現 (num_positions, hidden_size) を返す（``use_lora_gdn`` なら LoRA 付きの
-    GDN の層の出力で、再帰の状態と感度を 1 ティック進める）。"""
+    GDN の層の出力で、再帰の状態を 1 ティック進める）。"""
 
     def __init__(
         self,
@@ -137,7 +136,6 @@ class VLMReader:
                 self.const["bases"].append(base)
                 self.const["frozen"].append(frozen)
                 self.lora.append(lora)
-            self.lora_rank = vla.gdn_lora_rank
             self._reset_gdn()
         # 前のティックの LoRA 付きの層の読み（streaming の勾配を取り直すのに使う）
         self.previous_inputs: dict | None = None
@@ -152,19 +150,12 @@ class VLMReader:
 
     def _reset_gdn(self) -> None:
         self.gdn_states = [lora_gdn.init_state(base) for base in self.const["bases"]]
-        self.traces = [lora_gdn.init_trace(base, self.lora_rank) for base in self.const["bases"]]
 
-    def _lora_represent_impl(self, const, lora, x, valid, length, states, traces, image_positions):
-        y, next_states, auxes = lora_gdn.stack_forward(
-            const["bases"], const["frozen"], lora, self.lora_scale, x, valid, length, states, traces
+    def _lora_represent_impl(self, const, lora, x, valid, length, states, image_positions):
+        y, next_states = lora_gdn.stack_forward(
+            const["bases"], const["frozen"], lora, self.lora_scale, x, valid, length, states
         )
-        new_traces = [
-            lora_gdn.advance_trace(base, frozen, self.lora_scale, trace, aux, S, valid)
-            for base, frozen, trace, aux, (S, _) in zip(
-                const["bases"], const["frozen"], traces, auxes, states, strict=True
-            )
-        ]
-        return y[image_positions], next_states, new_traces
+        return y[image_positions], next_states
 
     def represent(
         self,
@@ -187,19 +178,17 @@ class VLMReader:
             "valid": jnp.arange(out.shape[0]) < length,
             "length": jnp.asarray(length, dtype=jnp.int32),
             "states": self.gdn_states,
-            "traces": self.traces,
             "image_positions": jnp.asarray(image_positions, dtype=jnp.int32),
             # このティックの読みに使った LoRA の重み。次のティックの学習の勾配はこの重みで取る
             "lora": self.lora,
         }
-        image, self.gdn_states, self.traces = self._lora_represent(
+        image, self.gdn_states = self._lora_represent(
             self.const,
             self.lora,
             inputs["x"],
             inputs["valid"],
             inputs["length"],
             inputs["states"],
-            inputs["traces"],
             inputs["image_positions"],
         )
         self.previous_inputs = self.latest_inputs

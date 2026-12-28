@@ -4,7 +4,7 @@
 - encoder: CarRacing の観測を流し、凍結した Qwen3.5 が返す画像のトークンの表現を、PyTorch の参照実装
   （scripts/jax_vla_reference.py）と比べる
 - heads: ヘッドの重みを PyTorch から写し、状態の作り方と、同じ乱数でのヘッドの損失・勾配・状態を比べる
-- lora: LoRA 付きの GDN の層の出力と RTRL の感度を LoRAGDNLayer と比べる
+- lora: LoRA 付きの GDN の層の出力・状態・LoRA の勾配を LoRAGDNLayer と比べる
 
     uv run python scripts/check_jax_vla.py --part encoder --steps 24 --window 1000 --overrides
     uv run python scripts/check_jax_vla.py --part heads --steps 0 --window 1 \
@@ -640,8 +640,8 @@ def check_heads(overrides: list[str]) -> None:
 
 
 def check_lora(steps: int) -> None:
-    """LoRA 付きの GDN の層 1 つを、長さの違うステップで読み続け、出力・状態・RTRL の感度・LoRA の B の
-    勾配（感度との縮約を含む）を LoRAGDNLayer と比べる。"""
+    """LoRA 付きの GDN の層 1 つを、長さの違うステップで読み続け、出力・状態・LoRA の B の勾配を
+    LoRAGDNLayer と比べる。"""
     from jax_vla_reference.lora_gdn import LORA_TARGETS, LoRAGDNLayer
 
     from vla_streaming_rl.jax_vla import lora_gdn
@@ -687,18 +687,14 @@ def check_lora(steps: int) -> None:
     }
     scale = alpha / rank
     S, h = lora_gdn.init_state(base)
-    trace = lora_gdn.init_trace(base, rank)
     S_t = torch.zeros(1, *S.shape, device="cuda")
     h_t = torch.zeros(1, *h.shape, device="cuda")
 
-    def jax_step(params, S, h, trace, x, valid, length):
-        y, S_next, h_next, aux = lora_gdn.forward(
-            base, frozen, params, scale, x, valid, length, S, h, trace
-        )
-        return y, S_next, h_next, lora_gdn.advance_trace(base, frozen, scale, trace, aux, S, valid)
+    def jax_step(params, S, h, x, valid, length):
+        return lora_gdn.forward(base, frozen, params, scale, x, valid, length, S, h)
 
-    def jax_loss(params, S, h, trace, x, valid, length, w):
-        y = lora_gdn.forward(base, frozen, params, scale, x, valid, length, S, h, trace)[0]
+    def jax_loss(params, S, h, x, valid, length, w):
+        y = jax_step(params, S, h, x, valid, length)[0]
         return jnp.sum(y * w)
 
     step_fn = jax.jit(jax_step)
@@ -713,8 +709,8 @@ def check_lora(steps: int) -> None:
         w = jnp.zeros((L, layer.hidden_size)).at[:length].set(to_jax(w_t[0]))
         valid = jnp.arange(L) < length
         n = jnp.asarray(length, jnp.int32)
-        grads = grad_fn(params, S, h, trace, x, valid, n, w)
-        y, S, h, trace = step_fn(params, S, h, trace, x, valid, n)
+        grads = grad_fn(params, S, h, x, valid, n, w)
+        y, S, h = step_fn(params, S, h, x, valid, n)
         layer.zero_grad()
         y_t, S_t, h_t = layer(
             x_t, torch.ones(1, length, dtype=torch.bool, device="cuda"), S_t, h_t, True
@@ -724,10 +720,6 @@ def check_lora(steps: int) -> None:
         report("layer output", y_t[0].detach().cpu().numpy(), np.asarray(y[:length]))
         report("state S", S_t[0].cpu().numpy(), np.asarray(S))
         report("conv inputs h", h_t[0].cpu().numpy(), np.asarray(h))
-        for target in lora_gdn.RECURRENT_TARGETS:
-            report(
-                f"trace {target}", layer.trace[target][0].cpu().numpy(), np.asarray(trace[target])
-            )
         for target in LORA_TARGETS:
             report(
                 f"grad B {target}",

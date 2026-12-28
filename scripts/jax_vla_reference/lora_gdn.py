@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
 """ステップをまたぐ記憶を持つ、Qwen3.5 の GDN の層1つ。
 
-LoRA は streaming の更新で RTRL で学習する。RTRL は層1つの構造化 RTRL で、LoRA の B に
-対する再帰状態 S の感度を、1ステップ分のトークンをまとめて進める。元の重みは、事前学習の
+LoRA は streaming の更新で、1ステップ分の逆伝播だけで学習する。元の重みは、事前学習の
 ものなら凍結し、``train_base`` ならリプレイの窓の BPTT で学習する。
 
 層の計算（transformers の Qwen3_5DecoderLayer と同じ）::
@@ -24,9 +23,7 @@ from torch import nn
 
 # LoRA を付ける射影（層のすべての線形写像）
 LORA_TARGETS = ("q", "k", "v", "z", "a", "b", "out", "gate", "up", "down")
-# 再帰状態 S に直接入る射影。A を凍結し（LoRA-FA）、RTRL の感度を B についてだけ持つ。
-# k の感度は対角だけを残す近似。ほかの射影は S に入らないので、
-# 1ステップ分の逆伝播だけで勾配が決まる
+# 再帰状態 S に直接入る射影。A を凍結し（LoRA-FA）、B だけを学習する
 RECURRENT_TARGETS = ("k", "v", "a", "b")
 
 
@@ -39,24 +36,15 @@ def l2norm(x: torch.Tensor, eps: float) -> torch.Tensor:
     return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + eps)
 
 
-def silu_grad(c: torch.Tensor) -> torch.Tensor:
-    sigmoid = torch.sigmoid(c)
-    return sigmoid * (1.0 + c * (1.0 - sigmoid))
-
-
 class LoRAGDNLayer(nn.Module):
     """GDN の層に LoRA を付け、再帰状態をステップをまたいで持ち越す層。
 
     ``forward`` は1ステップ分のトークンを、前のステップから持ち越した再帰状態 S と、畳み込みが
     読む直前のトークンの正規化した入力から読む。
 
-    ``use_trace``（streaming）なら、学習するのは LoRA だけで、元の重みと前の状態の勾配は切る。
-    RTRL で、LoRA の B に対する S の感度（トレース）を前向きに運び、今のステップの損失の勾配に
-    過去のステップを通る分を足す。層の入力は学習するパラメータによらないとし、k の対角近似を
-    除けば勾配は厳密（トレースを運ぶ間にパラメータが変わる分を除く）。トレースは1本の流れを
-    順に進めるので、バッチは 1 で、1ステップに1回だけ進める。
+    ``streaming`` なら、学習するのは LoRA だけで、元の重みと前の状態の勾配は切る。
 
-    ``use_trace`` でなければ（リプレイ）、LoRA の勾配を切り、元の重み（``train_base`` なら）と
+    ``streaming`` でなければ（リプレイ）、LoRA の勾配を切り、元の重み（``train_base`` なら）と
     前の状態に勾配を流して、窓のステップをまたいで BPTT する。
     """
 
@@ -101,7 +89,7 @@ class LoRAGDNLayer(nn.Module):
             else:
                 self.register_buffer(f"w_{name}", weight.detach().float().clone(), persistent=False)
         self.train_base = train_base
-        # forward が streaming（use_trace）で読んでいるか。勾配をどこで切るかを決める
+        # forward が streaming で読んでいるか。勾配をどこで切るかを決める
         self.streaming = False
         H, dk, dv = self.num_heads, self.key_dim, self.value_dim
         self.qkv_split = [H * dk, H * dk, H * dv]
@@ -135,17 +123,12 @@ class LoRAGDNLayer(nn.Module):
             else:
                 self.lora_A[target] = nn.Parameter(A)
             self.lora_B[target] = nn.Parameter(torch.zeros(out_features, lora_rank, device=device))
-        # B_v, B_a, B_b, B_k に対する S の感度 (1, H, d_k, d_v, rank)。None はまだ 0
-        self.trace: dict[str, torch.Tensor] | None = None
 
     def recurrent_size(self) -> int:
         """持ち越す状態の大きさ。S と、畳み込みが読む直前の conv_size - 1 トークンの正規化した入力。"""
         return (
             self.num_heads * self.key_dim * self.value_dim + (self.conv_size - 1) * self.hidden_size
         )
-
-    def reset_trace(self) -> None:
-        self.trace = None
 
     def lora_A_weight(self, target: str) -> torch.Tensor:
         if target in RECURRENT_TARGETS:
@@ -180,23 +163,6 @@ class LoRAGDNLayer(nn.Module):
                 F.linear(x, self.lora_A_weight(target)), self.lora_B_weight(target)
             )
         return y
-
-    def _lift(self, target: str, h: torch.Tensor) -> torch.Tensor:
-        """B に対する感度で、入力 h が B の行に掛かる形 s A h (..., rank)。"""
-        return self.lora_scale * h @ self.lora_A_weight(target).detach().T
-
-    def _correction(self) -> torch.Tensor:
-        """値は 0 で、パラメータに対する勾配が、前の状態を通る分（運んだ感度との縮約）になる項
-        (1, H, d_k, d_v)。"""
-        H, dk, dv, r = self.num_heads, self.key_dim, self.value_dim, self.lora_rank
-        trace = self.trace
-        correction = (
-            torch.einsum("bhijp,hjp->bhij", trace["v"], self.lora_B_weight("v").view(H, dv, r))
-            + torch.einsum("bhijp,hp->bhij", trace["a"], self.lora_B_weight("a"))
-            + torch.einsum("bhijp,hp->bhij", trace["b"], self.lora_B_weight("b"))
-            + torch.einsum("bhijp,hip->bhij", trace["k"], self.lora_B_weight("k").view(H, dk, r))
-        )
-        return correction - correction.detach()
 
     def _project(
         self, x: torch.Tensor, valid: torch.Tensor, h_prev: torch.Tensor
@@ -262,23 +228,18 @@ class LoRAGDNLayer(nn.Module):
         valid: torch.Tensor,
         S_prev: torch.Tensor,
         h_prev: torch.Tensor,
-        use_trace: bool,
+        streaming: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """1ステップ分のトークンの層の入力 x (B, L, D) を、fla の chunk カーネルでまとめて読む。
         ``valid`` (B, L) は詰め物でないトークンで、各行の先頭に詰めてある。前の状態は
         S_prev (B, H, d_k, d_v) と、直前の conv_size - 1 トークンの正規化した入力
-        h_prev (B, conv_size - 1, D)。``use_trace`` は streaming で読むか（クラスの説明を参照）。
+        h_prev (B, conv_size - 1, D)。``streaming`` はクラスの説明を参照。
 
         層の出力 (B, L, D) と、次の S と h を返す。"""
         B, L, _ = x.shape
-        self.streaming = use_trace
+        self.streaming = streaming
         lengths = valid.sum(dim=1)
         S = self._cut(S_prev)
-        if use_trace:
-            assert B == 1, B
-            assert set(self.lora_targets) == set(LORA_TARGETS), self.lora_targets
-            if self.trace is not None:
-                S = S + self._correction()
 
         p = self._project(x, valid, h_prev)
         o, S_next = chunk_gated_delta_rule(
@@ -293,133 +254,4 @@ class LoRAGDNLayer(nn.Module):
         )
         y = self._output(x, o, p["z"])
 
-        if use_trace:
-            self._advance_trace(
-                p["h_all"].detach(),
-                p["conv"].detach(),
-                p["k"].detach(),
-                p["v"].detach(),
-                torch.exp(p["log_alpha"]).detach(),
-                p["beta"].detach(),
-                p["a_pre"].detach(),
-                S_prev.detach(),
-                int(lengths[0]),
-            )
         return y, self._cut(S_next), self._last_inputs(p["h_all"], lengths)
-
-    @torch.no_grad()
-    def _advance_trace(
-        self,
-        h_all: torch.Tensor,
-        conv: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        alpha: torch.Tensor,
-        beta: torch.Tensor,
-        a_pre: torch.Tensor,
-        S_start: torch.Tensor,
-        length: int,
-    ) -> None:
-        """感度を、このステップの詰め物でないトークン t = 0..L-1 の分だけ進める。1トークンでは
-        M <- J_t M + I_t、J_t = alpha_t (I - beta_t k_t k_t^T)（キーの添字に掛かる）、I_t は前の状態を
-        止めたときの、そのトークンでの S の変化（畳み込みの窓のトークンを通る分を含む）。
-        L トークン分をまとめて
-
-            M <- G_{-1} M + sum_t G_t I_t,   G_t = J_{L-1} ... J_{t+1}（G_{L-1} = I）
-
-        とする。v, a, b の I_t はキーの添字に k_t か (d_k, d_v) の行列が掛かる形なので、G_t を
-        掛けてから t で縮約する。k の感度は対角の近似で、J_t の代わりに対角
-        alpha_t (1 - beta_t k_t^2) で運ぶ。"""
-        H, dk, dv, cs, r = (
-            self.num_heads,
-            self.key_dim,
-            self.value_dim,
-            self.conv_size,
-            self.lora_rank,
-        )
-        B = h_all.shape[0]
-        L = length
-        if self.trace is None:
-            self.trace = {
-                target: torch.zeros(B, H, dk, dv, r, device=h_all.device, dtype=h_all.dtype)
-                for target in RECURRENT_TARGETS
-            }
-        trace = self.trace
-        k, v, alpha, beta = k[:, :L], v[:, :L], alpha[:, :L], beta[:, :L]
-        neg_A = -torch.exp(self.w_A_log)
-        c_k = conv[:, :L, H * dk : 2 * H * dk].view(B, L, H, dk)
-        c_v = conv[:, :L, 2 * H * dk :].view(B, L, H, dv)
-        conv_k = self.w_conv[H * dk : 2 * H * dk, 0].view(H, dk, cs)
-        conv_v = self.w_conv[2 * H * dk :, 0].view(H, dv, cs)
-
-        def conv_lift(target: str, conv_weight: torch.Tensor) -> torch.Tensor:
-            """畳み込みの窓のトークンの s A h を、チャネルごとの畳み込みの重みで足したもの
-            (B, L, H, channels, rank)。"""
-            windows = self._lift(target, h_all[:, : cs - 1 + L]).unfold(1, cs, 1)  # (B, L, r, cs)
-            return torch.einsum("hcw,blrw->blhcr", conv_weight, windows)
-
-        # 各トークンを読む前の状態 S_{t-1} (B, L, H, d_k, d_v)
-        S = S_start
-        states = []
-        for t in range(L):
-            states.append(S)
-            decayed = alpha[:, t, :, None, None] * S
-            old_value = torch.einsum("bhkv,bhk->bhv", decayed, k[:, t])
-            S = decayed + torch.einsum(
-                "bhk,bhv->bhkv", k[:, t], beta[:, t, :, None] * (v[:, t] - old_value)
-            )
-        states = torch.stack(states, dim=1)
-        # 後ろのトークンのヤコビアンの積 G_t (B, L, H, d_k, d_k) と、全トークンの積 G_{-1}
-        G = torch.eye(dk, device=k.device, dtype=k.dtype).expand(B, H, dk, dk)
-        suffix = [G] * L
-        for t in reversed(range(L)):
-            suffix[t] = G
-            Gk = torch.einsum("bhij,bhj->bhi", G, k[:, t])
-            G = alpha[:, t, :, None, None] * (
-                G - beta[:, t, :, None, None] * Gk[..., None] * k[:, t, :, None, :]
-            )
-        G_all = G
-        suffix = torch.stack(suffix, dim=1)
-        Gk = torch.einsum("blhij,blhj->blhi", suffix, k)
-
-        sk = torch.einsum("blhkv,blhk->blhv", states, k)  # S^T k
-        residual = v - alpha[..., None] * sk
-        # v: I[i, j, p] = beta k_i silu'(c_v[j]) (畳み込んだ s A_v h)[j, p]
-        e_v = silu_grad(c_v)[..., None] * conv_lift("v", conv_v)
-        immediate_v = torch.einsum("blhi,blhjp->bhijp", beta[..., None] * Gk, e_v)
-        # a: I = (I - beta k k^T) S_{t-1} * d alpha / d pre * s A_a h_t
-        d_alpha = alpha * neg_A * torch.sigmoid(a_pre[:, :L])
-        P = states - beta[..., None, None] * k[..., None] * sk[:, :, :, None, :]
-        phi_a = d_alpha[..., None] * self._lift("a", h_all[:, cs - 1 : cs - 1 + L])[:, :, None, :]
-        immediate_a = torch.einsum(
-            "blhij,blhp->bhijp", torch.einsum("blhik,blhkj->blhij", suffix, P), phi_a
-        )
-        # b: I = k r^T * beta (1 - beta) * s A_b h_t
-        phi_b = (beta * (1.0 - beta))[..., None] * self._lift("b", h_all[:, cs - 1 : cs - 1 + L])[
-            :, :, None, :
-        ]
-        immediate_b = torch.einsum(
-            "blhi,blhjp->bhijp", Gk, residual[..., None] * phi_b[:, :, :, None, :]
-        )
-        for target, immediate in (("v", immediate_v), ("a", immediate_a), ("b", immediate_b)):
-            trace[target] = torch.einsum("bhik,bhkjp->bhijp", G_all, trace[target]) + immediate
-
-        # k（対角の近似）: S の行 i は B_k の行 (h, i) にだけよるとし、alpha (1 - beta k_i^2) で運ぶ。
-        # dk = Q dx、Q = n (I - k k^T)、n = 1 / |x|、x = silu(c_k)
-        x_k = F.silu(c_k)
-        n = torch.rsqrt((x_k * x_k).sum(dim=-1, keepdim=True) + 1e-6)  # (B, L, H, 1)
-        Q_diag = n * (1.0 - k * k)  # (B, L, H, d_k)
-        # (S^T Q)[j, i] = n (S[i, j] - k_i (S^T k)[j])
-        SQ = n[..., None] * (states - k[..., None] * sk[:, :, :, None, :])
-        coef = (
-            beta[..., None, None] * residual[:, :, :, None, :] * Q_diag[..., None]
-            - (alpha * beta)[..., None, None] * k[..., None] * SQ
-        )
-        f = silu_grad(c_k)[..., None] * conv_lift("k", conv_k)  # (B, L, H, d_k, r)
-        # 後ろのトークンの対角の積（そのトークンを含まない）と、全トークンの積
-        d = alpha[..., None] * (1.0 - beta[..., None] * k * k)  # (B, L, H, d_k)
-        inclusive = torch.flip(torch.cumprod(torch.flip(d, [1]), dim=1), [1])
-        exclusive = torch.cat([inclusive[:, 1:], torch.ones_like(d[:, :1])], dim=1)
-        trace["k"] = inclusive[:, 0, :, :, None, None] * trace["k"] + torch.einsum(
-            "blhij,blhip->bhijp", exclusive[..., None] * coef, f
-        )

@@ -66,7 +66,7 @@ class OffPolicyAgent:
         self.batch_size = batch_size
         self.is_learning = False
         self.streaming_update = streaming_update
-        # RTRL で学ぶのは LoRA なので、LoRA がなければ使えない
+        # 最新の遷移で学ぶのは LoRA なので、LoRA がなければ使えない
         assert network.use_lora_gdn or not streaming_update
 
         actor_opt = optax.adamw(actor_lr, weight_decay=weight_decay)

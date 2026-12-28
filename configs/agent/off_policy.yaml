@@ -14,8 +14,8 @@ critic_lr: 1e-5
 lora_lr: 1e-5
 lora_beta1: 0.999
 weight_decay: 0.01
-# true なら、最新の遷移を毎ティックのバッチに 1 サンプル足し、その勾配で LoRA を RTRL で学ぶ（2層以上では
-# 層ごとに閉じた近似）。vla.use_lora_gdn が true のときだけ
+# true なら、最新の遷移を毎ティックのバッチに 1 サンプル足し、その勾配で LoRA を学ぶ（勾配は 1 ステップの
+# 中だけを通り、持ち越した再帰の状態で切る）。vla.use_lora_gdn が true のときだけ
 streaming_update: false
 # 行動を選ぶとき、方策から引いてこの数の候補のうち主の割引率の Q が最大のものを実行する（1 なら方策の行動そのまま）
 infer_best_of_n: 1

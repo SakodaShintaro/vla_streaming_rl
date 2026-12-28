@@ -71,8 +71,8 @@ class ReferenceEncoder(nn.Module):
     直前の ``num_lora_gdn_layers`` 層の GDN に LoRA を付け、その層の再帰の状態をステップをまたいで
     持ち越す。``represent`` はその最も下の層の入力をこの
     ステップの全トークンについて取り出し、それらの層を ``LoRAGDNLayer`` で下から順に計算して、
-    画像のトークンの出力を表現にする。再帰の状態と RTRL の感度はエンコーダが持ち、LoRA は
-    ``represent`` の出力から作った状態の損失で RTRL で学習する。エピソードの始めで空にするかは
+    画像のトークンの出力を表現にする。再帰の状態はエンコーダが持ち、LoRA は
+    ``represent`` の出力から作った状態の損失で学習する。エピソードの始めで空にするかは
     ``represent`` の ``reset_state`` が決める。
     """
 
@@ -124,7 +124,7 @@ class ReferenceEncoder(nn.Module):
                     for index in lora_gdn_indices
                 ]
             )
-            # LoRA 付きの GDN の層の再帰の状態（最新のティックを読んだ後）。その感度は各層が持つ
+            # LoRA 付きの GDN の層の再帰の状態（最新のティックを読んだ後）
             self.gdn_state = self._initial_gdn_state()
         # 観測の画像（一人称の視点と、あれば鳥瞰図）ごとのトークンの格子を並べる。格子の
         # 大きさは画像の大きさからプロセッサが決める（256px なら統合後 8x8）
@@ -191,11 +191,11 @@ class ReferenceEncoder(nn.Module):
 
         ``use_lora_gdn`` でなければ、表現は画像のトークンの活性の ``image_layers`` の層での平均。
         ``use_lora_gdn`` なら、このステップの全トークンの LoRA 付きの GDN の層の入力を、前の再帰の
-        状態から層に下から順に読ませ、再帰の状態とその感度を1ティック進めて、最も上の層の画像の
-        トークンの出力を表現にする（``reset_state`` なら再帰の状態と感度を先に空にする）。凍結した
+        状態から層に下から順に読ませ、再帰の状態を1ティック進めて、最も上の層の画像の
+        トークンの出力を表現にする（``reset_state`` なら再帰の状態を先に空にする）。凍結した
         VLM は勾配なしで読み、GDN の層の出力は、次のティックの損失が勾配を LoRA まで流せるよう
         計算グラフ付きで返す。再帰の状態は層ごとの S と、畳み込みが読む直前のトークンの入力 h を
-        並べたもの。各層が自分の LoRA の感度だけを運ぶ（層ごとに閉じた近似）。"""
+        並べたもの。"""
         assert len(images) == self.images_num, (len(images), self.images_num)
         with torch.no_grad():
             if reset_state:
@@ -226,10 +226,7 @@ class ReferenceEncoder(nn.Module):
         if not self.use_lora_gdn:
             return self._image_tokens(inputs["input_ids"], step_outputs)
         if reset_state:
-            # 空の状態はパラメータによらないので、感度も 0 に戻す
             self.gdn_state = self._initial_gdn_state()
-            for layer in self.lora_gdn_layers:
-                layer.reset_trace()
         with torch.enable_grad():
             # このステップの全トークン（文と画像）の、最も下の GDN の層の入力 (1, L, hidden_size)
             x = step_outputs.hidden_states[self.lora_gdn_start].to(torch.float32)
