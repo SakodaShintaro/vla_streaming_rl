@@ -187,10 +187,8 @@ class SegmentACNetwork(VLMReader):
         self.lm_opt = optax.chain(
             optax.clip_by_global_norm(args.max_grad_norm), optax.adam(args.lm_lr)
         )
-        self.head_opt = optax.chain(
-            optax.clip_by_global_norm(args.max_grad_norm),
-            optax.adamw(args.head_lr, weight_decay=args.weight_decay),
-        )
+        self.max_grad_norm = float(args.max_grad_norm)
+        self.head_opt = optax.adamw(args.head_lr, weight_decay=args.weight_decay)
         self._reader_layers = jax.jit(lm_layers)
         self._infer = jax.jit(lambda *inputs: self._infer_impl(cfg, *inputs))
         self._update_stats = jax.jit(nn.update_running_stats)
@@ -298,6 +296,7 @@ class SegmentACNetwork(VLMReader):
         text_config = self.encoder.text_config
         num_positions = self.num_positions
         lm_layers, lm_opt, head_opt = self._lm_layers, self.lm_opt, self.head_opt
+        max_grad_norm = self.max_grad_norm
         no_action = jnp.zeros((1, 0))
 
         def loss_fn(params, stats, const, start_state, segment, batch):
@@ -394,9 +393,14 @@ class SegmentACNetwork(VLMReader):
                 params, stats, const, start_state, segment, batch
             )
             head_params = {k: v for k, v in params.items() if k != "lm"}
-            head_grads = {k: v for k, v in grads.items() if k != "lm"}
             info["lm_grad_norm"] = nn.global_norm(grads["lm"])
-            info["head_grad_norm"] = nn.global_norm(head_grads)
+            # off_policy と同じく、方策の勾配は残りのヘッドと別にクリップする
+            head_grads, info["head_grad_norm"] = nn.clip_by_global_norm(
+                {k: v for k, v in grads.items() if k not in ("lm", "policy")}, max_grad_norm
+            )
+            head_grads["policy"], info["policy_grad_norm"] = nn.clip_by_global_norm(
+                grads["policy"], max_grad_norm
+            )
             lm_updates, lm_state = lm_opt.update(grads["lm"], opt_state["lm"], params["lm"])
             head_updates, head_state = head_opt.update(head_grads, opt_state["heads"], head_params)
             info["lm_update_norm"] = nn.global_norm(lm_updates)
